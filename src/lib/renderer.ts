@@ -26,6 +26,8 @@ export interface RenderJob {
   promise: Promise<RenderOut>;
   setPriority(p: Priority): void;
   cancel(): void;
+  /** Cancels only if drawing has not started; a page already being drawn is finished and kept. */
+  cancelIfQueued(): void;
 }
 export interface OpenInfo {
   pageCount: number;
@@ -278,6 +280,12 @@ class Renderer {
           task.reject(new CancelledError('Cancelled'));
         } else if (task.state === 'running') task.state = 'cancelled';
       },
+      cancelIfQueued: () => {
+        if (task.state !== 'queued') return;
+        task.state = 'cancelled';
+        this.queue = this.queue.filter((t) => t !== task);
+        task.reject(new CancelledError('Cancelled'));
+      },
     };
   }
 
@@ -408,10 +416,17 @@ class PreviewCache {
     this.jobs.forEach((j, key) => key !== k && j.job.setPriority(PRIORITY.PREFETCH));
   }
 
-  /** Called when the preview closes: drop work that has not started. */
+  /** Called when the preview closes: drop work that has not started; pages being drawn are kept. */
   cancelPending() {
     this.protectedKey = null;
-    this.jobs.forEach((j) => j.job.cancel());
+    this.jobs.forEach((j) => j.job.cancelIfQueued());
+  }
+
+  /** Called when the mouse leaves a page before its hover preview was drawn. */
+  release(source: Source, pageIndex: number) {
+    const k = this.key(source, pageIndex);
+    if (this.protectedKey === k) this.protectedKey = null;
+    this.jobs.get(k)?.job.cancelIfQueued();
   }
 
   private evict() {

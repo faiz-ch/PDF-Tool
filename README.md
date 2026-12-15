@@ -29,6 +29,18 @@ npm run dev
 4. **Edit a group**: "Edit / preview" opens the group, where you can rename it, drag pages to reorder, rotate, preview, remove pages, add pages, set its size limit, or delete it. "+ Add N" on a group card appends the currently selected pages.
 5. **Generate**: produces one PDF per group, named after the group. Download each one, or all together as a ZIP.
 
+## Preview and grouping
+
+- **Hover preview** (mouse): rest the mouse on a page for half a second to see it large. It can be switched off with the *Hover preview* tick box in the header. On phones and tablets, use the 🔍 button.
+- **Group while previewing**: in the preview window, press **Space** (or *Select page*, or click the page) to select it, move with the arrow keys or *Previous / Next*, then *Create group* or *Add to group…*. The window stays open so the next group can be built straight away.
+
+## Autosave and caching
+
+- Work (files, page order, rotations, groups, size limits and thumbnails) is saved automatically in the browser's own storage on this computer and restored after a reload. Nothing is uploaded.
+- Saved work is erased automatically **7 days** after the last change, and at once by **Start over**, because these are often personal documents on shared computers.
+- Only one tab saves at a time; a second tab shows a warning. Private / incognito windows may not allow saving; a warning is shown.
+- A service worker (`public/sw.js`) keeps the app and its engines on the computer, so it opens instantly and works offline after the first visit. Each deployment replaces it automatically.
+
 ## Size limits and compression
 
 - **Default limit**: set in the header (3 MB initially). Each group can use the default, its own limit, or no limit.

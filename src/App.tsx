@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Thumb, { IconButton } from './components/Thumb';
-import { PreviewModal } from './components/Modal';
+import { PreviewModal, type PreviewSelection } from './components/Modal';
+import HoverPreview from './components/HoverPreview';
 import GroupEditor from './components/GroupEditor';
 import LimitSelect from './components/LimitSelect';
 import ResultsModal from './components/ResultsModal';
@@ -8,8 +9,41 @@ import { buildPdf, fileToSource, forgetEditDoc, formatBytes, isSupported, nextRo
 import { PRIORITY, isCancelled, previews, renderer, type RenderJob } from './lib/renderer';
 import { fileNamesFor, generateGroup, resolveLimitBytes } from './lib/generate';
 import type { Group, GroupResult, LimitSetting, PageItem, Source } from './lib/types';
+import {
+  EXPIRY_DAYS,
+  acquireTabLock,
+  checkStorage,
+  clearAll,
+  hasRoomFor,
+  isQuotaError,
+  loadSession,
+  pruneFiles,
+  saveFile,
+  saveState,
+  saveThumbs,
+  thumbKey,
+  timeAgo,
+  type StoreStatus,
+} from './lib/store';
 
 const THUMB_WIDTH = 260;
+const HOVER_DELAY_MS = 450;
+const HOVER_SETTING = 'pdf-grouper.hover-preview';
+
+function readSetting(key: string) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+function writeSetting(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* settings are a convenience only */
+  }
+}
 
 export default function App() {
   const [sources, setSources] = useState<Source[]>([]);
@@ -32,6 +66,23 @@ export default function App() {
   const [groupsOpen, setGroupsOpen] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement>(null);
+
+  // Autosave
+  const [storeStatus, setStoreStatus] = useState<StoreStatus>({ kind: 'starting' });
+  const [restoring, setRestoring] = useState(true);
+  const [restored, setRestored] = useState<{ at: number; pages: number; groups: number; missing: number } | null>(null);
+  const canSave = useRef(false); // true once saved work is loaded and this tab owns the session
+  const savedFiles = useRef(new Set<string>());
+  const unsavableFiles = useRef(new Set<string>());
+  const savedThumbs = useRef(new Set<string>());
+  const thumbQueue = useRef<{ key: string; blob: Blob }[]>([]);
+  const thumbTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Hover preview (mouse only; touch screens keep the 🔍 button)
+  const canHover = useMemo(() => window.matchMedia?.('(hover: hover) and (pointer: fine)').matches ?? false, []);
+  const [hoverOn, setHoverOn] = useState(() => readSetting(HOVER_SETTING) !== 'off');
+  const [hover, setHover] = useState<{ id: string; rect: DOMRect } | null>(null);
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const sourceMap = useMemo(() => new Map(sources.map((s) => [s.id, s])), [sources]);
   const pageMap = useMemo(() => new Map(pool.map((p) => [p.id, p])), [pool]);
@@ -105,6 +156,32 @@ export default function App() {
     });
   }, []);
 
+  const flushThumbSaves = useCallback(() => {
+    thumbTimer.current = null;
+    const batch = thumbQueue.current.splice(0);
+    if (!canSave.current || batch.length === 0) return;
+    saveThumbs(batch)
+      .then(() => batch.forEach((b) => savedThumbs.current.add(b.key)))
+      .catch(() => {
+        /* thumbnails are re-drawn after a reload if they could not be kept */
+      });
+  }, []);
+
+  /** Keeps a drawn thumbnail, so it appears instantly after a reload. */
+  const keepThumb = useCallback(
+    (key: string, url: string) => {
+      if (!canSave.current || savedThumbs.current.has(key)) return;
+      fetch(url)
+        .then((r) => r.blob())
+        .then((blob) => {
+          thumbQueue.current.push({ key, blob });
+          if (!thumbTimer.current) thumbTimer.current = setTimeout(flushThumbSaves, 1000);
+        })
+        .catch(() => {});
+    },
+    [flushThumbSaves],
+  );
+
   const finish = useCallback(
     (id: string, d: { thumb?: string; aspect?: number; thumbError?: boolean }) => {
       finished.current.set(id, d);
@@ -169,7 +246,10 @@ export default function App() {
       );
       jobs.current.set(p.id, job);
       job.promise
-        .then(({ url, aspect }) => finish(p.id, { thumb: url, aspect }))
+        .then(({ url, aspect }) => {
+          finish(p.id, { thumb: url, aspect });
+          keepThumb(thumbKey(p.sourceId, p.pageIndex), url);
+        })
         .catch((err) => {
           if (isCancelled(err)) return;
           console.error('Thumbnail render failed', err);
@@ -177,7 +257,7 @@ export default function App() {
           setRenderError(String((err as Error).message || err));
         });
     }
-  }, [pool, sourceMap, finish]);
+  }, [pool, sourceMap, finish, keepThumb]);
 
   /* ---------- Selection ---------- */
 
@@ -216,16 +296,33 @@ export default function App() {
     setRangeMode(false);
   };
 
+  const togglePage = useCallback(
+    (id: string) =>
+      setSelected((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      }),
+    [],
+  );
+
   /* ---------- Groups ---------- */
 
   const startGroup = () => setNaming(`Group ${groups.length + 1}`);
 
-  const createGroup = () => {
-    const name = (naming ?? '').trim();
-    if (!name || selected.size === 0) return;
-    setGroups((g) => [...g, { id: uid(), name, pageIds: selectedInOrder(), limit: 'default' }]);
-    setNaming(null);
+  /** Creates a group from the selected pages (in page order); returns how many pages it holds. */
+  const createGroupFrom = (rawName: string) => {
+    const name = rawName.trim();
+    const ids = selectedInOrder();
+    if (!name || ids.length === 0) return 0;
+    setGroups((g) => [...g, { id: uid(), name, pageIds: ids, limit: 'default' }]);
     clearSelection();
+    return ids.length;
+  };
+
+  const createGroup = () => {
+    if (createGroupFrom(naming ?? '')) setNaming(null);
   };
 
   const updateGroup = (g: Group) => setGroups((gs) => gs.map((x) => (x.id === g.id ? g : x)));
@@ -234,10 +331,13 @@ export default function App() {
     if (editingId === id) setEditingId(null);
   };
 
+  /** Appends the selected pages a group does not already hold; returns how many were added. */
   const addSelectedTo = (g: Group) => {
     const existing = new Set(g.pageIds);
-    updateGroup({ ...g, pageIds: [...g.pageIds, ...selectedInOrder().filter((id) => !existing.has(id))] });
+    const add = selectedInOrder().filter((id) => !existing.has(id));
+    updateGroup({ ...g, pageIds: [...g.pageIds, ...add] });
     clearSelection();
+    return add.length;
   };
 
   const rotatePage = (pageId: string, rotation: PageItem['rotation']) =>
@@ -308,7 +408,159 @@ export default function App() {
     setGroups([]);
     setEstimates({});
     setErrors([]);
+    setRestored(null);
     clearSelection();
+    savedFiles.current.clear();
+    unsavableFiles.current.clear();
+    savedThumbs.current.clear();
+    thumbQueue.current = [];
+    if (canSave.current)
+      clearAll()
+        .then(() => setStoreStatus({ kind: 'saved', at: Date.now() }))
+        .catch(() => {});
+  };
+
+  /* ---------- Autosave: restore on start ---------- */
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        if (!(await acquireTabLock())) {
+          setStoreStatus({ kind: 'other-tab' });
+          return;
+        }
+        const problem = await checkStorage();
+        if (problem) {
+          setStoreStatus({ kind: 'unavailable', message: problem });
+          return;
+        }
+        const r = await loadSession();
+        if (cancelled) return;
+        if (r && r.state.pages.length > 0) {
+          const opened: Source[] = [];
+          let missing = r.missingFiles;
+          for (const src of r.sources) {
+            try {
+              const info = await renderer.open(src);
+              src.pageCount = info.pageCount;
+              opened.push(src);
+            } catch {
+              missing++;
+            }
+          }
+          const live = new Set(opened.map((x) => x.id));
+          const pages: PageItem[] = r.state.pages
+            .filter((p) => live.has(p.sourceId))
+            .map((p) => {
+              const blob = r.thumbs.get(thumbKey(p.sourceId, p.pageIndex));
+              return { ...p, thumb: blob ? URL.createObjectURL(blob) : undefined };
+            });
+          const pageIds = new Set(pages.map((p) => p.id));
+          const restoredGroups = r.state.groups.map((g) => ({ ...g, pageIds: g.pageIds.filter((id) => pageIds.has(id)) }));
+          opened.forEach((x) => savedFiles.current.add(x.id));
+          r.thumbs.forEach((_, k) => savedThumbs.current.add(k));
+          // Newly added files (if any were dropped in while restoring) stay after the restored ones.
+          setSources((cur) => [...opened, ...cur]);
+          setPool((cur) => [...pages, ...cur]);
+          setGroups((cur) => [...restoredGroups, ...cur]);
+          setDefaultLimit(r.state.defaultLimit);
+          setRestored({ at: r.state.savedAt, pages: pages.length, groups: restoredGroups.length, missing });
+          pruneFiles(live).catch(() => {});
+        } else {
+          await clearAll().catch(() => {});
+        }
+        canSave.current = true;
+        setStoreStatus({ kind: 'saved', at: Date.now() });
+      } catch (e) {
+        setStoreStatus({ kind: 'unavailable', message: String((e as Error)?.message || e) });
+      } finally {
+        if (!cancelled) setRestoring(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  /* ---------- Autosave: save after every change (debounced) ---------- */
+
+  useEffect(() => {
+    if (restoring || !canSave.current) return;
+    const t = setTimeout(async () => {
+      setStoreStatus((st) => (st.kind === 'partial' ? st : { kind: 'saving' }));
+      let partial: string | null = null;
+      for (const src of sources) {
+        if (savedFiles.current.has(src.id) || unsavableFiles.current.has(src.id)) continue;
+        try {
+          if (!(await hasRoomFor(src.bytes.byteLength))) throw Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+          await saveFile(src);
+          savedFiles.current.add(src.id);
+        } catch (e) {
+          unsavableFiles.current.add(src.id);
+          partial = isQuotaError(e)
+            ? `Browser storage is full: “${src.name}” will not be restored after a reload.`
+            : `“${src.name}” could not be saved and will not be restored after a reload.`;
+        }
+      }
+      try {
+        await saveState({
+          version: 1,
+          savedAt: Date.now(),
+          pages: pool
+            .filter((p) => savedFiles.current.has(p.sourceId))
+            .map(({ thumb: _t, thumbError: _e, ...rest }) => rest),
+          groups,
+          defaultLimit,
+        });
+        if (partial) setStoreStatus({ kind: 'partial', message: partial });
+        else setStoreStatus((st) => (st.kind === 'partial' ? st : { kind: 'saved', at: Date.now() }));
+      } catch (e) {
+        setStoreStatus({
+          kind: 'partial',
+          message: isQuotaError(e) ? 'Browser storage is full: recent changes are not saved.' : 'Recent changes could not be saved.',
+        });
+      }
+    }, 600);
+    return () => clearTimeout(t);
+  }, [restoring, sources, pool, groups, defaultLimit]);
+
+  /* ---------- Hover preview ---------- */
+
+  const hoverAllowed = canHover && hoverOn && !preview && !editingId && !results && naming === null;
+
+  const startHover = useCallback(
+    (id: string, el: HTMLElement) => {
+      if (!hoverAllowed) return;
+      if (hoverTimer.current) clearTimeout(hoverTimer.current);
+      hoverTimer.current = setTimeout(() => setHover({ id, rect: el.getBoundingClientRect() }), HOVER_DELAY_MS);
+    },
+    [hoverAllowed],
+  );
+
+  const endHover = useCallback(() => {
+    if (hoverTimer.current) clearTimeout(hoverTimer.current);
+    hoverTimer.current = null;
+    setHover(null);
+  }, []);
+
+  useEffect(() => {
+    if (!hoverAllowed) endHover();
+  }, [hoverAllowed, endHover]);
+
+  const groupNamesOf = (pageId: string) => groups.filter((g) => g.pageIds.includes(pageId)).map((g) => g.name);
+
+  const previewSelection: PreviewSelection = {
+    selectedIds: selected,
+    groups,
+    onToggle: togglePage,
+    onClear: clearSelection,
+    onCreateGroup: createGroupFrom,
+    onAddToGroup: (groupId) => {
+      const g = groups.find((x) => x.id === groupId);
+      return g ? addSelectedTo(g) : 0;
+    },
+    suggestName: () => `Group ${groups.length + 1}`,
   };
 
   useEffect(() => {
@@ -377,6 +629,21 @@ export default function App() {
             </button>
           )}
         </div>
+        <SaveBadge status={storeStatus} />
+        {canHover && (
+          <label className="flex cursor-pointer items-center gap-1.5 text-sm text-slate-600" title="Show a large preview when the mouse rests on a page">
+            <input
+              type="checkbox"
+              className="h-4 w-4 accent-blue-700"
+              checked={hoverOn}
+              onChange={(e) => {
+                setHoverOn(e.target.checked);
+                writeSetting(HOVER_SETTING, e.target.checked ? 'on' : 'off');
+              }}
+            />
+            Hover preview
+          </label>
+        )}
         <div className="flex w-full items-center gap-2 sm:ml-auto sm:w-auto">
           <span className="text-sm font-medium text-slate-600">
             <span className="hidden lg:inline">Default size limit:</span>
@@ -385,6 +652,41 @@ export default function App() {
           <LimitSelect value={defaultLimit} onChange={setDefaultLimit} />
         </div>
       </header>
+
+      {restored && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900 sm:px-5">
+          <span className="flex-1">
+            <strong>Your previous work was restored</strong> (saved {timeAgo(restored.at)}): {restored.pages} page
+            {restored.pages === 1 ? '' : 's'}, {restored.groups} group{restored.groups === 1 ? '' : 's'}. Saved work is kept on this
+            computer only, for {EXPIRY_DAYS} days.
+            {restored.missing > 0 && ` ${restored.missing} file(s) could not be restored and must be added again.`}
+          </span>
+          <button className="btn py-1" onClick={startOver}>
+            Start over
+          </button>
+          <button className="text-blue-700 hover:text-blue-900" onClick={() => setRestored(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {(storeStatus.kind === 'other-tab' || storeStatus.kind === 'unavailable' || storeStatus.kind === 'partial') && (
+        <div className="border-b border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900 sm:px-5">
+          {storeStatus.kind === 'other-tab' && (
+            <>
+              <strong>The tool is already open in another tab.</strong> Work in this tab is not saved; use the other tab, or close it
+              and reload this one.
+            </>
+          )}
+          {storeStatus.kind === 'unavailable' && (
+            <>
+              <strong>Autosave is not available in this window</strong> (for example a private or incognito window). Your work
+              will be lost if the page is reloaded or closed.
+            </>
+          )}
+          {storeStatus.kind === 'partial' && <strong>{storeStatus.message}</strong>}
+        </div>
+      )}
 
       {renderError && (
         <div className="flex items-start gap-3 border-b border-amber-200 bg-amber-50 px-3 py-2 sm:px-5 text-sm text-amber-800">
@@ -413,8 +715,12 @@ export default function App() {
 
       <div className="flex min-h-0 flex-1">
         {/* Page pool */}
-        <main ref={mainRef} className="relative min-w-0 flex-1 overflow-y-auto p-3 sm:p-5">
-          {pool.length === 0 && loading === 0 ? (
+        <main ref={mainRef} onScroll={hover ? endHover : undefined} className="relative min-w-0 flex-1 overflow-y-auto p-3 sm:p-5">
+          {pool.length === 0 && restoring ? (
+            <div className="flex h-full items-center justify-center text-slate-500">
+              <span className="animate-pulse">Checking for saved work…</span>
+            </div>
+          ) : pool.length === 0 && loading === 0 ? (
             <button
               onClick={() => fileInput.current?.click()}
               className="flex h-full w-full flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-white text-slate-500 hover:border-blue-400 hover:text-blue-600"
@@ -465,6 +771,8 @@ export default function App() {
                       label={pageLabel(p)}
                       selected={selected.has(p.id)}
                       onClick={(e) => onPageClick(i, e)}
+                      onHoverStart={canHover ? (el) => startHover(p.id, el) : undefined}
+                      onHoverEnd={canHover ? endHover : undefined}
                       badge={
                         count > 0 && (
                           <span
@@ -671,8 +979,26 @@ export default function App() {
           sources={sourceMap}
           onIndex={(index) => setPreview((pv) => pv && { ...pv, index })}
           onClose={() => setPreview(null)}
+          selection={previewSelection}
         />
       )}
+
+      {hover &&
+        hoverAllowed &&
+        (() => {
+          const p = pageMap.get(hover.id);
+          const src = p && sourceMap.get(p.sourceId);
+          return p && src ? (
+            <HoverPreview
+              page={p}
+              source={src}
+              rect={hover.rect}
+              label={pageLabel(p)}
+              groupNames={groupNamesOf(p.id)}
+              selected={selected.has(p.id)}
+            />
+          ) : null;
+        })()}
 
       {results && (
         <ResultsModal
@@ -685,5 +1011,23 @@ export default function App() {
         />
       )}
     </div>
+  );
+}
+
+/** Small autosave indicator in the header. */
+function SaveBadge({ status }: { status: StoreStatus }) {
+  const map: Record<StoreStatus['kind'], { text: string; cls: string; title: string }> = {
+    starting: { text: 'Loading…', cls: 'text-slate-400', title: 'Checking for saved work' },
+    saving: { text: 'Saving…', cls: 'text-slate-500', title: 'Saving your work on this computer' },
+    saved: { text: '✓ Saved', cls: 'text-emerald-700', title: `Work is saved on this computer for ${EXPIRY_DAYS} days` },
+    partial: { text: '⚠ Partly saved', cls: 'text-amber-700', title: 'Some files could not be saved' },
+    'other-tab': { text: '⚠ Not saving', cls: 'text-amber-700', title: 'Open in another tab' },
+    unavailable: { text: '⚠ Autosave off', cls: 'text-amber-700', title: 'This window cannot save work' },
+  };
+  const m = map[status.kind];
+  return (
+    <span className={`text-xs font-medium ${m.cls}`} title={m.title} data-testid="save-status">
+      {m.text}
+    </span>
   );
 }

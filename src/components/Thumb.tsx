@@ -12,16 +12,33 @@ interface Props {
   size?: 'md' | 'sm';
   /** Lets the page list know when this card is on screen, so it is drawn first. */
   cardRef?: (el: HTMLDivElement | null) => void;
+  /** Mouse rests on / leaves the card (used for the hover preview). */
+  onHoverStart?: (el: HTMLDivElement) => void;
+  onHoverEnd?: () => void;
 }
 
 /** Square thumbnail box so rotated pages always fit without layout jumps. */
-export default function Thumb({ page, label, selected, dimmed, badge, onClick, actions, size = 'md', cardRef }: Props) {
+export default function Thumb({
+  page,
+  label,
+  selected,
+  dimmed,
+  badge,
+  onClick,
+  actions,
+  size = 'md',
+  cardRef,
+  onHoverStart,
+  onHoverEnd,
+}: Props) {
   const box = size === 'md' ? 'h-40' : 'h-28';
   return (
     <div
       ref={cardRef}
       data-page-id={page.id}
       onClick={onClick}
+      onMouseEnter={onHoverStart ? (e) => onHoverStart(e.currentTarget) : undefined}
+      onMouseLeave={onHoverEnd}
       className={`group relative select-none rounded-lg border bg-white p-2 shadow-sm transition ${
         onClick ? 'cursor-pointer' : ''
       } ${selected ? 'border-blue-600 ring-2 ring-blue-500' : 'border-slate-200 hover:border-slate-400'} ${
