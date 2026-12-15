@@ -31,7 +31,7 @@ npm run dev
 
 ## Preview and grouping
 
-- **Hover preview** (mouse): rest the mouse on a page for half a second to see it large. It can be switched off with the *Hover preview* tick box in the header. On phones and tablets, use the 🔍 button.
+- **Hover preview** (mouse): rest the mouse on a page for half a second and a large preview opens beside it, with the same controls as the preview window (select, create group, add to group, rotate, previous / next, Space and arrow keys, ⤢ for the full window). It stays open while the mouse is on it. Once a page is selected or the preview has been used, it stays open until closed with ✕ or Esc, and follows the page the mouse rests on next. On phones and tablets, use the 🔍 button.
 - **Group while previewing**: in the preview window, press **Space** (or *Select page*, or click the page) to select it, move with the arrow keys or *Previous / Next*, then *Create group* or *Add to group…*. The window stays open so the next group can be built straight away.
 
 ## Autosave and caching

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Thumb, { IconButton } from './components/Thumb';
 import { PreviewModal, type PreviewSelection } from './components/Modal';
-import HoverPreview from './components/HoverPreview';
+import PagePeek from './components/PagePeek';
 import GroupEditor from './components/GroupEditor';
 import LimitSelect from './components/LimitSelect';
 import ResultsModal from './components/ResultsModal';
@@ -27,23 +27,8 @@ import {
 } from './lib/store';
 
 const THUMB_WIDTH = 260;
-const HOVER_DELAY_MS = 450;
-const HOVER_SETTING = 'pdf-grouper.hover-preview';
-
-function readSetting(key: string) {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-function writeSetting(key: string, value: string) {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    /* settings are a convenience only */
-  }
-}
+const HOVER_DELAY_MS = 450; // mouse must rest this long before the hover preview opens or switches
+const HOVER_CLOSE_MS = 300; // grace time to move the mouse from a page onto its preview
 
 export default function App() {
   const [sources, setSources] = useState<Source[]>([]);
@@ -80,9 +65,12 @@ export default function App() {
 
   // Hover preview (mouse only; touch screens keep the 🔍 button)
   const canHover = useMemo(() => window.matchMedia?.('(hover: hover) and (pointer: fine)').matches ?? false, []);
-  const [hoverOn, setHoverOn] = useState(() => readSetting(HOVER_SETTING) !== 'off');
-  const [hover, setHover] = useState<{ id: string; rect: DOMRect } | null>(null);
-  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [peek, setPeek] = useState<{ id: string; rect: DOMRect } | null>(null);
+  const [peekPinned, setPeekPinned] = useState(false); // used (clicked, typed in) since it opened
+  const [peekNaming, setPeekNaming] = useState(false);
+  const switchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const overPeek = useRef(false);
 
   const sourceMap = useMemo(() => new Map(sources.map((s) => [s.id, s])), [sources]);
   const pageMap = useMemo(() => new Map(pool.map((p) => [p.id, p])), [pool]);
@@ -526,29 +514,68 @@ export default function App() {
   }, [restoring, sources, pool, groups, defaultLimit]);
 
   /* ---------- Hover preview ---------- */
+  // Opens when the mouse rests on a page. It stays while the mouse is on it; once anything is
+  // selected, or it has been used, it stays until closed with ✕ or Esc, and follows the page
+  // the mouse rests on next.
 
-  const hoverAllowed = canHover && hoverOn && !preview && !editingId && !results && naming === null;
+  const hoverAllowed = canHover && !preview && !editingId && !results && naming === null;
+  const peekSticky = peekPinned || peekNaming || selected.size > 0;
+  const stickyRef = useRef(peekSticky);
+  stickyRef.current = peekSticky;
+  const namingRef = useRef(peekNaming);
+  namingRef.current = peekNaming;
+
+  const clearTimers = () => {
+    if (switchTimer.current) clearTimeout(switchTimer.current);
+    if (closeTimer.current) clearTimeout(closeTimer.current);
+    switchTimer.current = closeTimer.current = null;
+  };
+
+  const closePeek = useCallback(() => {
+    clearTimers();
+    overPeek.current = false;
+    setPeek(null);
+    setPeekPinned(false);
+    setPeekNaming(false);
+  }, []);
+
+  const scheduleClose = useCallback(() => {
+    if (closeTimer.current) clearTimeout(closeTimer.current);
+    closeTimer.current = setTimeout(() => {
+      if (!overPeek.current && !stickyRef.current) closePeek();
+    }, HOVER_CLOSE_MS);
+  }, [closePeek]);
 
   const startHover = useCallback(
     (id: string, el: HTMLElement) => {
-      if (!hoverAllowed) return;
-      if (hoverTimer.current) clearTimeout(hoverTimer.current);
-      hoverTimer.current = setTimeout(() => setHover({ id, rect: el.getBoundingClientRect() }), HOVER_DELAY_MS);
+      if (!hoverAllowed || namingRef.current) return; // never switch away while a group name is being typed
+      if (switchTimer.current) clearTimeout(switchTimer.current);
+      if (closeTimer.current) clearTimeout(closeTimer.current);
+      switchTimer.current = setTimeout(() => {
+        setPeek((cur) => (cur?.id === id ? cur : { id, rect: el.getBoundingClientRect() }));
+      }, HOVER_DELAY_MS);
     },
     [hoverAllowed],
   );
 
   const endHover = useCallback(() => {
-    if (hoverTimer.current) clearTimeout(hoverTimer.current);
-    hoverTimer.current = null;
-    setHover(null);
-  }, []);
+    if (switchTimer.current) clearTimeout(switchTimer.current);
+    switchTimer.current = null;
+    scheduleClose();
+  }, [scheduleClose]);
 
   useEffect(() => {
-    if (!hoverAllowed) endHover();
-  }, [hoverAllowed, endHover]);
+    if (!hoverAllowed) closePeek();
+  }, [hoverAllowed, closePeek]);
 
-  const groupNamesOf = (pageId: string) => groups.filter((g) => g.pageIds.includes(pageId)).map((g) => g.name);
+  useEffect(() => {
+    if (!peek) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closePeek();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [peek, closePeek]);
 
   const previewSelection: PreviewSelection = {
     selectedIds: selected,
@@ -565,11 +592,12 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !preview && !editingId && !naming) clearSelection();
+      // With the hover preview open, Esc closes it and keeps the selection.
+      if (e.key === 'Escape' && !preview && !editingId && !naming && !peek) clearSelection();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [preview, editingId, naming]);
+  }, [preview, editingId, naming, peek]);
 
   const editing = groups.find((g) => g.id === editingId) ?? null;
   const emptyGroups = groups.filter((g) => g.pageIds.length === 0).length;
@@ -630,20 +658,6 @@ export default function App() {
           )}
         </div>
         <SaveBadge status={storeStatus} />
-        {canHover && (
-          <label className="flex cursor-pointer items-center gap-1.5 text-sm text-slate-600" title="Show a large preview when the mouse rests on a page">
-            <input
-              type="checkbox"
-              className="h-4 w-4 accent-blue-700"
-              checked={hoverOn}
-              onChange={(e) => {
-                setHoverOn(e.target.checked);
-                writeSetting(HOVER_SETTING, e.target.checked ? 'on' : 'off');
-              }}
-            />
-            Hover preview
-          </label>
-        )}
         <div className="flex w-full items-center gap-2 sm:ml-auto sm:w-auto">
           <span className="text-sm font-medium text-slate-600">
             <span className="hidden lg:inline">Default size limit:</span>
@@ -715,7 +729,7 @@ export default function App() {
 
       <div className="flex min-h-0 flex-1">
         {/* Page pool */}
-        <main ref={mainRef} onScroll={hover ? endHover : undefined} className="relative min-w-0 flex-1 overflow-y-auto p-3 sm:p-5">
+        <main ref={mainRef} onScroll={peek && !peekSticky ? closePeek : undefined} className="relative min-w-0 flex-1 overflow-y-auto p-3 sm:p-5">
           {pool.length === 0 && restoring ? (
             <div className="flex h-full items-center justify-center text-slate-500">
               <span className="animate-pulse">Checking for saved work…</span>
@@ -785,9 +799,11 @@ export default function App() {
                       }
                       actions={
                         <>
-                          <IconButton title="Preview" onClick={() => setPreview({ list: pool, index: i })}>
-                            🔍
-                          </IconButton>
+                          {!canHover && (
+                            <IconButton title="Preview" onClick={() => setPreview({ list: pool, index: i })}>
+                              🔍
+                            </IconButton>
+                          )}
                           <IconButton title="Rotate" onClick={() => rotatePage(p.id, nextRotation(p.rotation))}>
                             ↻
                           </IconButton>
@@ -983,21 +999,39 @@ export default function App() {
         />
       )}
 
-      {hover &&
+      {peek &&
         hoverAllowed &&
         (() => {
-          const p = pageMap.get(hover.id);
-          const src = p && sourceMap.get(p.sourceId);
-          return p && src ? (
-            <HoverPreview
-              page={p}
-              source={src}
-              rect={hover.rect}
-              label={pageLabel(p)}
-              groupNames={groupNamesOf(p.id)}
-              selected={selected.has(p.id)}
+          const index = pool.findIndex((p) => p.id === peek.id);
+          if (index < 0) return null;
+          return (
+            <PagePeek
+              list={pool}
+              index={index}
+              sources={sourceMap}
+              anchor={peek.rect}
+              selection={previewSelection}
+              label={pageLabel}
+              sticky={peekSticky}
+              onIndex={(i) => pool[i] && setPeek((cur) => cur && { ...cur, id: pool[i].id })}
+              onClose={closePeek}
+              onExpand={() => {
+                closePeek();
+                setPreview({ list: pool, index });
+              }}
+              onRotate={rotatePage}
+              onInteract={() => setPeekPinned(true)}
+              onNamingChange={setPeekNaming}
+              onMouseEnter={() => {
+                overPeek.current = true;
+                clearTimers();
+              }}
+              onMouseLeave={() => {
+                overPeek.current = false;
+                scheduleClose();
+              }}
             />
-          ) : null;
+          );
         })()}
 
       {results && (
