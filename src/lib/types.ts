@@ -46,6 +46,18 @@ export interface Group {
   name: string;
   pageIds: string[];
   limit: LimitSetting;
+  /** Present when the group was made by AI grouping. */
+  ai?: GroupAiInfo;
+}
+
+export interface GroupAiInfo {
+  draft: boolean; // not yet accepted by the user
+  edited: boolean; // changed by the user since the AI made it (kept when AI grouping runs again)
+  confidence: 'high' | 'medium' | 'low';
+  reason: string;
+  documents: { title: string; pageIds: string[] }[];
+  unclassified?: boolean; // the "Unclassified — check manually" group
+  reasons?: Record<string, string>; // why each unclassified page could not be placed
 }
 
 export type ResultStatus = 'ok' | 'compressed' | 'over-limit' | 'error';

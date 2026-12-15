@@ -53,6 +53,19 @@ Click a count to show only those pages. In the side preview, **Show text** displ
 - Only one tab saves at a time; a second tab shows a warning. Private / incognito windows may not allow saving; a warning is shown.
 - A service worker (`public/sw.js`) keeps the app and its engines on the computer, so it opens instantly and works offline after the first visit. Each deployment replaces it automatically.
 
+## AI grouping
+
+**✨ AI grouping** (groups bar) reads the page check text and proposes the groups: how many, their names, and which pages go where. Nothing is final: AI groups are marked **AI** until accepted, and **Undo AI grouping** restores the previous groups.
+
+- **Providers:** Google Gemini (default; the newest light "Flash-Lite" model is chosen automatically), Anthropic Claude, OpenAI ChatGPT, xAI Grok and Meta Llama. The model list is loaded live with your key.
+- **What is sent:** the first lines of text of each page, plus small images of hard-to-read pages (can be switched off). Files themselves are never uploaded. The size of the request is shown before sending.
+- **Privacy:** with a free-tier Gemini key, Google may use what is sent to improve its products. For personal documents use a key from a paid Google project.
+- **Keys** are kept only for the open tab, unless *Remember on this device* is ticked.
+- **Relay:** ChatGPT, Grok and Meta do not accept calls from web pages, so they go through this site's relay, which forwards the request and stores nothing: `vercel.json` (rewrites) on Vercel, `nginx.conf` + `relay.inc` in Docker, `vite.config.ts` during development. Gemini and Claude are called directly.
+- **Choices:** one group per document type or per document; group only new pages, redo the AI groups (your own and changed groups are kept), or start again.
+- **Checks:** every page ends in exactly one group or in *Unclassified — check manually*, with the reason. Groups with low confidence are highlighted. Possibly missing documents are listed as AI suggestions.
+- Large uploads (over 120 pages) are sent in parts of 100 pages.
+
 ## Size limits and compression
 
 - **Default limit**: set in the header (3 MB initially). Each group can use the default, its own limit, or no limit.
@@ -69,6 +82,7 @@ Click a count to show only those pages. In the side preview, **Show text** displ
 | `src/App.tsx` | Main screen: page pool, selection, group panel |
 | `src/components/` | Thumbnails, group editor, preview, results, size-limit picker |
 | `src/lib/pdf.ts` | Loading files, rendering pages (pdf.js), building PDFs (pdf-lib), compression worker bridge |
+| `src/lib/ai/` | AI grouping: providers, request and checking of the reply, key settings |
 | `src/lib/ocr.ts` | Page check: OCR, orientation, blank / dark / hard-to-read, possible duplicates |
 | `src/lib/store.ts` | Autosave in the browser's database |
 | `src/lib/generate.ts` | Per-group generation pipeline, file naming, ZIP |

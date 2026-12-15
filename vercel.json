@@ -4,6 +4,15 @@
   "outputDirectory": "dist",
   "headers": [
     {
+      "source": "/api/relay/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-store"
+        }
+      ]
+    },
+    {
       "source": "/sw.js",
       "headers": [
         {
@@ -60,6 +69,20 @@
           "value": "no-referrer"
         }
       ]
+    }
+  ],
+  "rewrites": [
+    {
+      "source": "/api/relay/openai/:path*",
+      "destination": "https://api.openai.com/:path*"
+    },
+    {
+      "source": "/api/relay/xai/:path*",
+      "destination": "https://api.x.ai/:path*"
+    },
+    {
+      "source": "/api/relay/meta/:path*",
+      "destination": "https://api.llama.com/:path*"
     }
   ]
 }

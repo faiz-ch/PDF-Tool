@@ -6,6 +6,10 @@ import GroupsBar from './components/GroupsBar';
 import { usePreviewKeys } from './components/PageView';
 import AnalysisBar, { FlagIcons, type FlagKind, type PageFlags } from './components/AnalysisBar';
 import { CancelledOcr, findDuplicates, ocr, type OcrState } from './lib/ocr';
+import AiDialog, { type AiMode, type AiPlan } from './components/AiDialog';
+import AiSummary from './components/AiSummary';
+import { UNCLASSIFIED, type AiPage, type AiRunResult, type RegroupHint } from './lib/ai/grouping';
+import type { ProviderId } from './lib/ai/providers';
 import GroupEditor from './components/GroupEditor';
 import LimitSelect from './components/LimitSelect';
 import ResultsModal from './components/ResultsModal';
@@ -103,6 +107,15 @@ export default function App() {
   const [urdu, setUrdu] = useState(() => readSetting(URDU_SETTING) === 'on');
   const [analyseRequested, setAnalyseRequested] = useState(false);
   const [flagFilter, setFlagFilter] = useState<FlagKind | null>(null);
+
+  // AI grouping
+  const [aiOpen, setAiOpen] = useState<{ hint: RegroupHint } | null>(null);
+  const [aiSummary, setAiSummary] = useState<{
+    result: AiRunResult;
+    info: { provider: ProviderId; model: string };
+    groupIds: string[];
+    snapshot: Group[];
+  } | null>(null);
   const ocrQueued = useRef(new Set<string>());
   const analysisSaveQueue = useRef<{ key: string; analysis: PageAnalysis }[]>([]);
   const analysisSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -348,7 +361,15 @@ export default function App() {
     if (createGroupFrom(naming ?? '')) setNaming(null);
   };
 
-  const updateGroup = (g: Group) => setGroups((gs) => gs.map((x) => (x.id === g.id ? g : x)));
+  // Changing an AI group marks it "edited", so running AI grouping again keeps it.
+  const updateGroup = (g: Group) =>
+    setGroups((gs) =>
+      gs.map((x) => {
+        if (x.id !== g.id) return x;
+        const changed = x.name !== g.name || x.limit !== g.limit || x.pageIds.join() !== g.pageIds.join();
+        return changed && g.ai && !g.ai.edited ? { ...g, ai: { ...g.ai, edited: true } } : g;
+      }),
+    );
   const deleteGroup = (id: string) => {
     setGroups((gs) => gs.filter((g) => g.id !== id));
     if (editingId === id) setEditingId(null);
@@ -597,7 +618,7 @@ export default function App() {
 
   // Space selects the page in the side preview, arrow keys move it (not while a window is open).
   usePreviewKeys(
-    sidePanelOn && sideIndex >= 0 && !preview && !editingId && !results,
+    sidePanelOn && sideIndex >= 0 && !preview && !editingId && !results && !aiOpen && !aiSummary,
     sideIndex >= 0 ? pool[sideIndex] : undefined,
     sideIndex,
     pool.length,
@@ -723,6 +744,144 @@ export default function App() {
   const analysedCount = pool.filter((p) => analysisOf(p)).length;
   const failedCount = pool.filter((p) => ocrFailed.has(thumbKey(p.sourceId, p.pageIndex))).length;
 
+  /* ---------- AI grouping ---------- */
+
+
+  const grouped = useMemo(() => new Set(groups.flatMap((g) => g.pageIds)), [groups]);
+  const ungroupedCount = pool.filter((p) => !grouped.has(p.id)).length;
+  const hasUneditedDrafts = groups.some((g) => g.ai?.draft && !g.ai.edited);
+
+  const aiModes = useMemo(() => {
+    const m: { id: AiMode; label: string; help: string }[] = [];
+    if (groups.length && ungroupedCount)
+      m.push({
+        id: 'ungrouped',
+        label: `Group only the ${ungroupedCount} page${ungroupedCount === 1 ? '' : 's'} not in any group yet`,
+        help: 'Keeps all current groups; the AI may add pages to them.',
+      });
+    if (hasUneditedDrafts)
+      m.push({ id: 'redo', label: 'Redo the AI groups', help: 'Replaces AI draft groups you have not changed; keeps your own groups and the ones you changed.' });
+    m.push({ id: 'all', label: groups.length ? 'Start again with all pages' : 'Group all pages', help: groups.length ? 'Replaces all current groups.' : '' });
+    return m;
+  }, [groups.length, ungroupedCount, hasUneditedDrafts]);
+
+  const aiDefaultMode = (hint: RegroupHint): AiMode =>
+    hint && hasUneditedDrafts ? 'redo' : aiModes[0].id;
+
+  /** Groups that stay, and the pages to send, for each choice. */
+  const keptGroups = useCallback(
+    (mode: AiMode) => (mode === 'all' ? [] : mode === 'redo' ? groups.filter((g) => !(g.ai?.draft && !g.ai.edited)) : groups),
+    [groups],
+  );
+
+  const aiPlan = useCallback(
+    (mode: AiMode): AiPlan => {
+      const keep = keptGroups(mode);
+      const inKept = new Set(keep.flatMap((g) => g.pageIds));
+      const chosen = pool.filter((p) => !inKept.has(p.id));
+      const n = new Map(chosen.map((p, i) => [p.id, i + 1]));
+      const dupOf = new Map<string, string[]>();
+      for (const set of duplicateSets) for (const id of set) dupOf.set(id, set.filter((x) => x !== id));
+      const pages: AiPage[] = chosen.map((p, i) => {
+        const a = analysisOf(p);
+        const flags: string[] = [];
+        const dups = (dupOf.get(p.id) ?? []).map((x) => n.get(x)).filter(Boolean);
+        if (dups.length) flags.push(`possible duplicate of page ${dups.join(', ')}`);
+        if (a?.blank) flags.push('blank page');
+        if (a?.dark) flags.push('very dark scan');
+        return {
+          n: i + 1,
+          id: p.id,
+          label: pageLabel(p),
+          fileName: p.sourceName,
+          text: a?.text ?? '',
+          hard: !a || a.hard || a.dark || (!a.blank && a.words < 3),
+          flags,
+        };
+      });
+      return { pages, existingGroups: keep.filter((g) => !g.ai?.unclassified).map((g) => g.name) };
+    },
+    [keptGroups, pool, duplicateSets, analysisOf, pageLabel],
+  );
+
+  /** Small upright image of a page, for pages the OCR could not read. */
+  const aiImage = useCallback(
+    async (page: AiPage) => {
+      const p = pageMap.get(page.id)!;
+      const src = sourceMap.get(p.sourceId)!;
+      const { url } = await renderer.request(src, p.pageIndex, 640, PRIORITY.BACKGROUND, 0.7).promise;
+      let blob = await (await fetch(url)).blob();
+      URL.revokeObjectURL(url);
+      if (p.rotation) {
+        const bmp = await createImageBitmap(blob);
+        const side = p.rotation % 180 !== 0;
+        const c = document.createElement('canvas');
+        c.width = side ? bmp.height : bmp.width;
+        c.height = side ? bmp.width : bmp.height;
+        const ctx = c.getContext('2d')!;
+        ctx.translate(c.width / 2, c.height / 2);
+        ctx.rotate((p.rotation * Math.PI) / 180);
+        ctx.drawImage(bmp, -bmp.width / 2, -bmp.height / 2);
+        bmp.close();
+        blob = await new Promise<Blob>((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('image'))), 'image/jpeg', 0.7));
+      }
+      const base64 = await new Promise<string>((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => res(String(r.result).split(',')[1] ?? '');
+        r.onerror = () => rej(r.error);
+        r.readAsDataURL(blob);
+      });
+      return { mime: 'image/jpeg', base64 };
+    },
+    [pageMap, sourceMap],
+  );
+
+  const applyAi = (r: AiRunResult, mode: AiMode, info: { provider: ProviderId; model: string }) => {
+    const snapshot = groups;
+    const keep = keptGroups(mode).map((g) => ({ ...g, pageIds: [...g.pageIds] }));
+    const created: Group[] = [];
+    const touched = new Set<string>();
+    for (const d of r.groups) {
+      const same = keep.find((g) => !g.ai?.unclassified && g.name.toLowerCase() === d.name.toLowerCase());
+      if (same) {
+        same.pageIds = [...same.pageIds, ...d.pageIds.filter((id) => !same.pageIds.includes(id))];
+        touched.add(same.id);
+      } else
+        created.push({
+          id: uid(),
+          name: d.name,
+          pageIds: d.pageIds,
+          limit: 'default',
+          ai: { draft: true, edited: false, confidence: d.confidence, reason: d.reason, documents: d.documents },
+        });
+    }
+    if (r.unclassified.length) {
+      const reasons = Object.fromEntries(r.unclassified.map((u) => [u.pageId, u.reason]));
+      const ids = r.unclassified.map((u) => u.pageId);
+      const old = keep.find((g) => g.ai?.unclassified);
+      if (old) {
+        old.pageIds = [...old.pageIds, ...ids.filter((id) => !old.pageIds.includes(id))];
+        old.ai = { ...old.ai!, reasons: { ...old.ai!.reasons, ...reasons } };
+        touched.add(old.id);
+      } else
+        created.push({
+          id: uid(),
+          name: UNCLASSIFIED,
+          pageIds: ids,
+          limit: 'default',
+          ai: { draft: true, edited: false, confidence: 'low', reason: '', documents: [], unclassified: true, reasons },
+        });
+    }
+    // New groups follow the existing ones, in page order (the unclassified group last).
+    const next = [...keep, ...created.filter((g) => !g.ai?.unclassified), ...created.filter((g) => g.ai?.unclassified)];
+    setGroups(next);
+    setAiOpen(null);
+    setAiSummary({ result: r, info, groupIds: [...created.map((g) => g.id), ...touched], snapshot });
+  };
+
+  const acceptAllAi = () => setGroups((gs) => gs.map((g) => (g.ai?.draft ? { ...g, ai: { ...g.ai, draft: false } } : g)));
+  const deleteAiDrafts = () => setGroups((gs) => gs.filter((g) => !g.ai?.draft));
+
   const previewSelection: PreviewSelection = {
     selectedIds: selected,
     groups,
@@ -739,11 +898,11 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // With the hover preview open, Esc closes it and keeps the selection.
-      if (e.key === 'Escape' && !preview && !editingId && !naming) clearSelection();
+      if (e.key === 'Escape' && !preview && !editingId && !naming && !aiOpen && !aiSummary) clearSelection();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [preview, editingId, naming]);
+  }, [preview, editingId, naming, aiOpen, aiSummary]);
 
   const editing = groups.find((g) => g.id === editingId) ?? null;
 
@@ -874,6 +1033,10 @@ export default function App() {
           onOpen={setEditingId}
           onAddSelected={addSelectedTo}
           onGenerate={generate}
+          aiAvailable={pool.length > 0 && !restoring}
+          onAiGroup={() => setAiOpen({ hint: null })}
+          onAcceptAi={acceptAllAi}
+          onDeleteAi={deleteAiDrafts}
         />
         {/* Page pool */}
         <main ref={mainRef} className="relative min-w-0 flex-1 overflow-y-auto p-3 sm:p-5">
@@ -1093,6 +1256,49 @@ export default function App() {
           onIndex={(index) => setPreview((pv) => pv && { ...pv, index })}
           onClose={() => setPreview(null)}
           selection={previewSelection}
+        />
+      )}
+
+      {aiOpen && (
+        <AiDialog
+          readStatus={{
+            done: analysedCount + failedCount,
+            total: pool.length,
+            running: ocrState.kind === 'running' || ocrState.kind === 'loading',
+            onRead: () => {
+              setAnalyseRequested(true);
+              ocr.resume();
+            },
+          }}
+          modes={aiModes}
+          defaultMode={aiDefaultMode(aiOpen.hint)}
+          plan={aiPlan}
+          hint={aiOpen.hint}
+          getImage={aiImage}
+          onDone={applyAi}
+          onClose={() => setAiOpen(null)}
+        />
+      )}
+
+      {aiSummary && !editing && (
+        <AiSummary
+          result={aiSummary.result}
+          info={aiSummary.info}
+          groups={groups.filter((g) => aiSummary.groupIds.includes(g.id))}
+          onOpenGroup={(id) => setEditingId(id)}
+          onAcceptAll={() => {
+            acceptAllAi();
+            setAiSummary(null);
+          }}
+          onUndo={() => {
+            setGroups(aiSummary.snapshot);
+            setAiSummary(null);
+          }}
+          onRegroup={(hint) => {
+            setAiSummary(null);
+            setAiOpen({ hint });
+          }}
+          onClose={() => setAiSummary(null)}
         />
       )}
 

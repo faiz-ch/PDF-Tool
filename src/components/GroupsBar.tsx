@@ -15,6 +15,10 @@ export default function GroupsBar({
   onOpen,
   onAddSelected,
   onGenerate,
+  onAiGroup,
+  aiAvailable,
+  onAcceptAi,
+  onDeleteAi,
 }: {
   groups: Group[];
   estimates: Record<string, { size: number }>;
@@ -23,7 +27,12 @@ export default function GroupsBar({
   onOpen: (groupId: string) => void;
   onAddSelected: (group: Group) => void;
   onGenerate: () => void;
+  onAiGroup: () => void;
+  aiAvailable: boolean;
+  onAcceptAi: () => void;
+  onDeleteAi: () => void;
 }) {
+  const drafts = groups.filter((g) => g.ai?.draft).length;
   const ready = groups.filter((g) => g.pageIds.length > 0).length;
   const empty = groups.length - ready;
 
@@ -55,11 +64,27 @@ export default function GroupsBar({
               onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), onOpen(g.id))}
               title={`${g.name} — click for details and changes`}
               className={`group flex max-w-48 shrink-0 sm:max-w-60 cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-left shadow-sm hover:border-blue-400 hover:bg-blue-50 ${
-                isEmpty ? 'border-amber-300 bg-amber-50' : 'border-slate-200 bg-white'
+                isEmpty || g.ai?.unclassified
+                  ? 'border-amber-300 bg-amber-50'
+                  : g.ai?.draft && g.ai.confidence === 'low'
+                    ? 'border-amber-400 bg-white'
+                    : g.ai?.draft
+                      ? 'border-violet-300 bg-white'
+                      : 'border-slate-200 bg-white'
               }`}
             >
               <div className="min-w-0">
-                <div className="truncate text-sm font-semibold text-slate-800">{g.name || 'Unnamed'}</div>
+                <div className="flex items-center gap-1 truncate text-sm font-semibold text-slate-800">
+                  {g.ai?.draft && (
+                    <span
+                      className={`shrink-0 rounded px-1 text-[10px] font-bold text-white ${g.ai.confidence === 'low' || g.ai.unclassified ? 'bg-amber-500' : 'bg-violet-600'}`}
+                      title={g.ai.unclassified ? 'Pages the AI could not place' : `AI draft · confidence ${g.ai.confidence}. Click to review.`}
+                    >
+                      AI
+                    </span>
+                  )}
+                  <span className="truncate">{g.name || 'Unnamed'}</span>
+                </div>
                 <div className={`whitespace-nowrap text-[11px] ${isEmpty || over ? 'text-amber-700' : 'text-slate-500'}`}>
                   {isEmpty
                     ? 'empty'
@@ -82,6 +107,31 @@ export default function GroupsBar({
           );
         })}
       </div>
+
+      {drafts > 0 && (
+        <div className="flex shrink-0 flex-col gap-0.5">
+          <button className="text-xs font-semibold text-emerald-700 hover:underline" onClick={onAcceptAi} title="Keep all AI draft groups">
+            ✓ Accept AI ({drafts})
+          </button>
+          <button
+            className="text-xs font-semibold text-red-600 hover:underline"
+            onClick={() => confirm(`Delete the ${drafts} AI draft group${drafts === 1 ? "" : "s"}? Accepted groups and your own groups are kept.`) && onDeleteAi()}
+          >
+            ✕ Delete AI drafts
+          </button>
+        </div>
+      )}
+
+      <button
+        className="shrink-0 rounded-lg border border-violet-300 bg-violet-50 px-3 py-2 text-sm font-semibold text-violet-800 shadow-sm hover:bg-violet-100 disabled:cursor-not-allowed disabled:opacity-40"
+        onClick={onAiGroup}
+        disabled={!aiAvailable}
+        title="Let AI read the pages and make the groups"
+        data-testid="ai-open"
+      >
+        ✨ <span className="hidden sm:inline">AI grouping</span>
+        <span className="sm:hidden">AI</span>
+      </button>
 
       <button className="btn-primary shrink-0 py-2" disabled={ready === 0} onClick={onGenerate}>
         <span className="sm:hidden">Generate{ready ? ` (${ready})` : ''}</span>

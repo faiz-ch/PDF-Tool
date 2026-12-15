@@ -132,12 +132,54 @@ export default function GroupEditor({
           >
             Delete group
           </button>
+          {group.ai?.draft && (
+            <button className="btn" onClick={() => onChange({ ...group, ai: { ...group.ai!, draft: false } })} title="Keep this group as it is">
+              ✓ Accept AI group
+            </button>
+          )}
           <button className="btn-primary" onClick={onClose}>
             Done
           </button>
         </>
       }
     >
+      {group.ai && (
+        <div className={`mb-4 rounded-lg border p-3 text-sm ${group.ai.unclassified ? 'border-amber-200 bg-amber-50' : 'border-violet-200 bg-violet-50'}`} data-testid="ai-info">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded bg-violet-600 px-1.5 text-xs font-semibold text-white">AI</span>
+            <span className="font-medium text-slate-800">
+              {group.ai.unclassified ? 'The AI could not place these pages' : group.ai.reason || 'Made by AI grouping'}
+            </span>
+            {!group.ai.unclassified && (
+              <span className="text-xs text-slate-600">
+                Confidence: <strong>{group.ai.confidence}</strong>
+              </span>
+            )}
+            {group.ai.draft ? <span className="text-xs text-violet-700">· draft</span> : <span className="text-xs text-emerald-700">· accepted</span>}
+          </div>
+          {group.ai.documents.length > 1 && (
+            <ul className="mt-2 list-inside list-disc text-xs text-slate-700">
+              {group.ai.documents.map((d, i) => (
+                <li key={i}>
+                  {d.title}: {d.pageIds.map((id) => (pages.get(id) ? pageLabel(pages.get(id)!) : '')).filter(Boolean).join(', ')}
+                </li>
+              ))}
+            </ul>
+          )}
+          {group.ai.unclassified && group.ai.reasons && (
+            <ul className="mt-2 space-y-0.5 text-xs text-amber-900">
+              {group.pageIds.map((id) =>
+                pages.get(id) ? (
+                  <li key={id}>
+                    {pageLabel(pages.get(id)!)}: {group.ai!.reasons![id] || 'not identified'}
+                  </li>
+                ) : null,
+              )}
+            </ul>
+          )}
+        </div>
+      )}
+
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <span className="text-sm font-medium text-slate-600">Size limit:</span>
         <LimitSelect
