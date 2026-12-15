@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { previews } from '../lib/renderer';
 import type { PageItem, Source } from '../lib/types';
 import { PageImage, SelectionControls, useNotice, usePageImage, usePreviewKeys, type PreviewSelection } from './PageView';
@@ -18,13 +18,24 @@ export function Modal({
   footer?: ReactNode;
   wide?: boolean;
 }) {
+  const root = useRef<HTMLDivElement>(null);
+  // With a window open on top of another, only the top one reacts to Esc.
+  const isTop = () => {
+    const all = document.querySelectorAll('[data-modal]');
+    return all[all.length - 1] === root.current;
+  };
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && isTop() && onClose();
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 sm:p-4" onMouseDown={onClose}>
+    <div
+      ref={root}
+      data-modal
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 sm:p-4"
+      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+    >
       <div
         onMouseDown={(e) => e.stopPropagation()}
         className={`flex h-[100dvh] w-full flex-col bg-white shadow-2xl sm:h-auto sm:max-h-[92vh] sm:rounded-xl ${wide ? 'sm:max-w-6xl' : 'sm:max-w-3xl'}`}

@@ -10,6 +10,7 @@ import AiDialog, { type AiMode, type AiPlan } from './components/AiDialog';
 import AiSummary from './components/AiSummary';
 import { UNCLASSIFIED, type AiPage, type AiRunResult, type RegroupHint } from './lib/ai/grouping';
 import type { ProviderId } from './lib/ai/providers';
+import { loadRules, missingRequired, validity, validityText, type GroupRules } from './lib/ai/rules';
 import GroupEditor from './components/GroupEditor';
 import LimitSelect from './components/LimitSelect';
 import ResultsModal from './components/ResultsModal';
@@ -112,9 +113,10 @@ export default function App() {
   const [aiOpen, setAiOpen] = useState<{ hint: RegroupHint } | null>(null);
   const [aiSummary, setAiSummary] = useState<{
     result: AiRunResult;
-    info: { provider: ProviderId; model: string };
+    info: { provider: ProviderId; model: string; rules: GroupRules | null };
     groupIds: string[];
     snapshot: Group[];
+    missing: string[];
   } | null>(null);
   const ocrQueued = useRef(new Set<string>());
   const analysisSaveQueue = useRef<{ key: string; analysis: PageAnalysis }[]>([]);
@@ -836,7 +838,7 @@ export default function App() {
     [pageMap, sourceMap],
   );
 
-  const applyAi = (r: AiRunResult, mode: AiMode, info: { provider: ProviderId; model: string }) => {
+  const applyAi = (r: AiRunResult, mode: AiMode, info: { provider: ProviderId; model: string; rules: GroupRules | null }) => {
     const snapshot = groups;
     const keep = keptGroups(mode).map((g) => ({ ...g, pageIds: [...g.pageIds] }));
     const created: Group[] = [];
@@ -846,13 +848,24 @@ export default function App() {
       if (same) {
         same.pageIds = [...same.pageIds, ...d.pageIds.filter((id) => !same.pageIds.includes(id))];
         touched.add(same.id);
+        if (d.certificate) same.ai = same.ai ? { ...same.ai, certificate: d.certificate } : same.ai;
       } else
         created.push({
           id: uid(),
           name: d.name,
           pageIds: d.pageIds,
           limit: 'default',
-          ai: { draft: true, edited: false, confidence: d.confidence, reason: d.reason, documents: d.documents },
+          ai: {
+            draft: true,
+            edited: false,
+            confidence: d.confidence,
+            reason: d.reason,
+            documents: d.documents,
+            certificate: d.certificate,
+            superseded: r.superseded
+              .filter((x) => x.group.toLowerCase() === d.name.toLowerCase())
+              .map((x) => ({ pageId: x.pageId, reason: x.reason })),
+          },
         });
     }
     if (r.unclassified.length) {
@@ -876,8 +889,18 @@ export default function App() {
     const next = [...keep, ...created.filter((g) => !g.ai?.unclassified), ...created.filter((g) => g.ai?.unclassified)];
     setGroups(next);
     setAiOpen(null);
-    setAiSummary({ result: r, info, groupIds: [...created.map((g) => g.id), ...touched], snapshot });
+    // With HR rules, "missing" means required groups not found; otherwise the AI's own suggestions.
+    const missing = info.rules ? missingRequired(next.map((g) => g.name), info.rules) : r.missing;
+    setAiSummary({ result: r, info, groupIds: [...created.map((g) => g.id), ...touched], snapshot, missing });
   };
+
+  const warnDays = loadRules().expiryWarnDays;
+
+  /** Expired or soon-expiring certificates (FRC, PMDC), shown as a notice under the groups bar. */
+  const certAlerts = groups
+    .filter((g) => g.ai?.certificate)
+    .map((g) => ({ g, v: validity(g.ai!.certificate!.validUntil, warnDays) }))
+    .filter(({ v }) => v.status !== 'valid');
 
   const acceptAllAi = () => setGroups((gs) => gs.map((g) => (g.ai?.draft ? { ...g, ai: { ...g.ai, draft: false } } : g)));
   const deleteAiDrafts = () => setGroups((gs) => gs.filter((g) => !g.ai?.draft));
@@ -1037,7 +1060,18 @@ export default function App() {
           onAiGroup={() => setAiOpen({ hint: null })}
           onAcceptAi={acceptAllAi}
           onDeleteAi={deleteAiDrafts}
+          warnDays={warnDays}
         />
+        {certAlerts.length > 0 && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-red-200 bg-red-50 px-3 py-2 text-sm text-red-900 sm:px-5" data-testid="cert-alerts">
+            <strong>Certificate check:</strong>
+            {certAlerts.map(({ g, v }) => (
+              <button key={g.id} className="text-left hover:underline" onClick={() => setEditingId(g.id)}>
+                {v.status === 'expired' ? '⛔' : v.status === 'expiring' ? '⚠' : '?'} <strong>{g.name}</strong>: {validityText(v)}
+              </button>
+            ))}
+          </div>
+        )}
         {/* Page pool */}
         <main ref={mainRef} className="relative min-w-0 flex-1 overflow-y-auto p-3 sm:p-5">
           {pool.length === 0 && restoring ? (
@@ -1284,6 +1318,12 @@ export default function App() {
         <AiSummary
           result={aiSummary.result}
           info={aiSummary.info}
+          missing={aiSummary.missing}
+          warnDays={warnDays}
+          pageLabelOf={(id) => {
+            const pg = pageMap.get(id);
+            return pg ? pageLabel(pg) : '';
+          }}
           groups={groups.filter((g) => aiSummary.groupIds.includes(g.id))}
           onOpenGroup={(id) => setEditingId(id)}
           onAcceptAll={() => {

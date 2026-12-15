@@ -56,6 +56,8 @@ export interface GroupAiInfo {
   confidence: 'high' | 'medium' | 'low';
   reason: string;
   documents: { title: string; pageIds: string[] }[];
+  certificate?: CertInfo; // validity read from the certificate (FRC, PMDC)
+  superseded?: { pageId: string; reason: string }[]; // older certificates left out of this group
   unclassified?: boolean; // the "Unclassified — check manually" group
   reasons?: Record<string, string>; // why each unclassified page could not be placed
 }
@@ -71,4 +73,12 @@ export interface GroupResult {
   limitBytes: number | null;
   status: ResultStatus;
   message?: string;
+}
+
+/** Validity read by the AI from a certificate (dates as YYYY-MM-DD, null when not readable). */
+export interface CertInfo {
+  validUntil: string | null;
+  issueDate: string | null;
+  evidence: string; // the date text as printed
+  pageId?: string;
 }

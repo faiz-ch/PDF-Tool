@@ -2,6 +2,9 @@ import { Modal } from './Modal';
 import { providerInfo, type ProviderId } from '../lib/ai/providers';
 import type { AiRunResult } from '../lib/ai/grouping';
 import type { Group } from '../lib/types';
+import type { GroupRules } from '../lib/ai/rules';
+import { validity, validityText } from '../lib/ai/rules';
+import { validityClass } from './Validity';
 
 const CONF = {
   high: { text: 'High', cls: 'bg-emerald-100 text-emerald-800' },
@@ -14,6 +17,9 @@ export default function AiSummary({
   result,
   groups,
   info,
+  missing,
+  warnDays,
+  pageLabelOf,
   onOpenGroup,
   onAcceptAll,
   onUndo,
@@ -22,7 +28,10 @@ export default function AiSummary({
 }: {
   result: AiRunResult;
   groups: Group[]; // the AI groups now in the app
-  info: { provider: ProviderId; model: string };
+  info: { provider: ProviderId; model: string; rules: GroupRules | null };
+  missing: string[];
+  warnDays: number;
+  pageLabelOf: (pageId: string) => string;
   onOpenGroup: (id: string) => void;
   onAcceptAll: () => void;
   onUndo: () => void;
@@ -115,12 +124,60 @@ export default function AiSummary({
         </ul>
         {low.length > 0 && <p className="text-amber-800">⚠ {low.length} group{low.length === 1 ? ' has' : 's have'} low confidence: please check them first.</p>}
 
-        {result.missing.length > 0 && (
+        {normal.some((g) => g.ai?.certificate) && (
+          <div className="rounded-lg border border-slate-200 p-3" data-testid="ai-certs">
+            <h4 className="mb-2 font-semibold text-slate-800">Certificate validity</h4>
+            <ul className="space-y-1.5">
+              {normal
+                .filter((g) => g.ai?.certificate)
+                .map((g) => {
+                  const v = validity(g.ai!.certificate!.validUntil, warnDays);
+                  return (
+                    <li key={g.id} className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium">{g.name}</span>
+                      <span className={`rounded px-2 py-0.5 text-xs font-semibold ${validityClass(v)}`}>{validityText(v)}</span>
+                      {g.ai!.superseded?.length ? (
+                        <span className="text-xs text-slate-500">
+                          latest of {g.ai!.superseded.length + 1}; older left out
+                        </span>
+                      ) : null}
+                    </li>
+                  );
+                })}
+            </ul>
+            <p className="mt-2 text-xs text-slate-500">Dates are read by the AI from the scans; please confirm them on the certificates.</p>
+          </div>
+        )}
+
+        {(result.excluded.length > 0 || result.superseded.length > 0) && (
+          <div className="rounded-lg border border-slate-200 p-3" data-testid="ai-left-out">
+            <h4 className="mb-1 font-semibold text-slate-800">Left out (not in any PDF)</h4>
+            <ul className="space-y-0.5 text-slate-700">
+              {[...new Set(result.excluded.map((e) => e.topic))].map((topic) => (
+                <li key={topic}>
+                  <strong>{topic}</strong> (not needed): {result.excluded.filter((e) => e.topic === topic).map((e) => pageLabelOf(e.pageId)).join(', ')}
+                </li>
+              ))}
+              {result.superseded.map((x) => (
+                <li key={x.pageId}>
+                  <strong>{x.group}</strong>, older certificate: {pageLabelOf(x.pageId)} ({x.reason})
+                </li>
+              ))}
+            </ul>
+            <p className="mt-1 text-xs text-slate-500">To keep any of these pages, select them and add them to a group.</p>
+          </div>
+        )}
+
+        {missing.length > 0 && (
           <div className="rounded-lg border border-slate-200 p-3" data-testid="ai-missing">
-            <h4 className="font-semibold text-slate-800">Possibly missing documents</h4>
-            <p className="mb-2 text-xs text-slate-500">AI suggestions of documents usually found in such a file that were not seen. Please verify.</p>
+            <h4 className="font-semibold text-slate-800">{info.rules ? 'Required documents not found' : 'Possibly missing documents'}</h4>
+            <p className="mb-2 text-xs text-slate-500">
+              {info.rules
+                ? 'Groups marked as required in the group rules that were not found in these files.'
+                : 'AI suggestions of documents usually found in such a file that were not seen. Please verify.'}
+            </p>
             <ul className="space-y-1">
-              {result.missing.map((m) => (
+              {missing.map((m) => (
                 <li key={m} className="flex items-center gap-2">
                   <span className="text-red-600">✗</span> {m}
                 </li>

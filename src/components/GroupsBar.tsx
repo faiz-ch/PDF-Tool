@@ -1,6 +1,7 @@
 import { formatBytes } from '../lib/pdf';
 import { resolveLimitBytes } from '../lib/generate';
 import type { Group } from '../lib/types';
+import { ValidityBadge } from './Validity';
 
 /**
  * Compact strip of groups above the pages: name, page count and size only.
@@ -19,6 +20,7 @@ export default function GroupsBar({
   aiAvailable,
   onAcceptAi,
   onDeleteAi,
+  warnDays,
 }: {
   groups: Group[];
   estimates: Record<string, { size: number }>;
@@ -31,6 +33,7 @@ export default function GroupsBar({
   aiAvailable: boolean;
   onAcceptAi: () => void;
   onDeleteAi: () => void;
+  warnDays: number;
 }) {
   const drafts = groups.filter((g) => g.ai?.draft).length;
   const ready = groups.filter((g) => g.pageIds.length > 0).length;
@@ -84,6 +87,7 @@ export default function GroupsBar({
                     </span>
                   )}
                   <span className="truncate">{g.name || 'Unnamed'}</span>
+                  {g.ai?.certificate && <ValidityBadge cert={g.ai.certificate} warnDays={warnDays} />}
                 </div>
                 <div className={`whitespace-nowrap text-[11px] ${isEmpty || over ? 'text-amber-700' : 'text-slate-500'}`}>
                   {isEmpty

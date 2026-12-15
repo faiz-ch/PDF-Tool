@@ -16,6 +16,8 @@ import Thumb, { IconButton } from './Thumb';
 import LimitSelect from './LimitSelect';
 import { nextRotation } from '../lib/pdf';
 import type { Group, PageItem } from '../lib/types';
+import { loadRules, validity, validityText } from '../lib/ai/rules';
+import { validityClass } from './Validity';
 
 interface Props {
   group: Group;
@@ -165,6 +167,25 @@ export default function GroupEditor({
                 </li>
               ))}
             </ul>
+          )}
+          {group.ai.certificate &&
+            (() => {
+              const v = validity(group.ai.certificate.validUntil, loadRules().expiryWarnDays);
+              const pg = group.ai.certificate.pageId && pages.get(group.ai.certificate.pageId);
+              return (
+                <div className="mt-2 flex flex-wrap items-center gap-2" data-testid="cert-info">
+                  <span className={`rounded px-2 py-0.5 text-xs font-semibold ${validityClass(v)}`}>{validityText(v)}</span>
+                  {group.ai.certificate.evidence && <span className="text-xs text-slate-600">As printed: “{group.ai.certificate.evidence}”</span>}
+                  {pg && <span className="text-xs text-slate-500">({pageLabel(pg)})</span>}
+                  <span className="text-xs text-slate-500">Read by AI from the scan; please confirm on the certificate.</span>
+                </div>
+              );
+            })()}
+          {group.ai.superseded && group.ai.superseded.length > 0 && (
+            <div className="mt-2 text-xs text-slate-700">
+              Older certificates left out (only the latest is kept):{' '}
+              {group.ai.superseded.map((x) => `${pages.get(x.pageId) ? pageLabel(pages.get(x.pageId)!) : ''} (${x.reason})`).join('; ')}
+            </div>
           )}
           {group.ai.unclassified && group.ai.reasons && (
             <ul className="mt-2 space-y-0.5 text-xs text-amber-900">

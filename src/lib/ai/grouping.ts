@@ -5,6 +5,8 @@
  */
 import { AiError, send, type Part, type ProviderId } from './providers';
 import type { GroupingLevel } from './settings';
+import type { GroupRules } from './rules';
+import type { CertInfo } from '../types';
 
 export const UNCLASSIFIED = 'Unclassified — check manually';
 const BATCH_SIZE = 100; // pages per request; larger uploads are sent in parts
@@ -31,11 +33,14 @@ export interface AiGroupDraft {
   confidence: 'high' | 'medium' | 'low';
   reason: string;
   documents: { title: string; pageIds: string[] }[];
+  certificate?: CertInfo; // for groups whose rule checks validity (FRC, PMDC)
 }
 
 export interface AiRunResult {
   groups: AiGroupDraft[];
   unclassified: { pageId: string; reason: string }[];
+  excluded: { pageId: string; topic: string }[]; // not-needed topics, left out of all groups
+  superseded: { pageId: string; group: string; reason: string }[]; // older certificates, left out
   people: string[];
   missing: string[];
   warnings: string[];
@@ -56,6 +61,7 @@ export interface RunOptions {
   sendImages: boolean;
   existingGroups: string[]; // names the AI may reuse when grouping only some pages
   hint: RegroupHint;
+  rules: GroupRules | null; // HR group rules, when switched on
   getImage: (page: AiPage) => Promise<{ mime: string; base64: string }>;
   onStatus: (text: string) => void;
   signal: AbortSignal;
@@ -63,7 +69,36 @@ export interface RunOptions {
 
 /* ---------- Request ---------- */
 
-function systemPrompt(level: GroupingLevel, hint: RegroupHint) {
+function rulesText(r: GroupRules) {
+  const lines = r.groups.map((g) => {
+    const marks = [g.latestOnly ? 'keep only latest' : '', g.checkValidity ? 'check validity' : ''].filter(Boolean);
+    const per = g.perDesignation
+      ? ` One group PER DESIGNATION, named "${g.name} - <Designation>" (for example "${g.name} - Associate Professor" and "${g.name} - Assistant Professor").`
+      : '';
+    return `- "${g.name}"${marks.length ? ` [${marks.join(', ')}]` : ''}: ${g.description}${per}`;
+  });
+  return `Use THESE GROUPS whenever pages match them, copying the names exactly:
+${lines.join('\n')}
+${
+  r.allowOther
+    ? '- Documents that fit none of these groups: create suitable additional groups with clear names.'
+    : '- Documents that fit none of these groups: put their pages in "unclassified".'
+}
+${
+  r.excluded.length
+    ? `NOT NEEDED: never make groups for these topics; list their pages in "excluded" with the topic: ${r.excluded.map((e) => `"${e}"`).join(', ')}.`
+    : ''
+}
+Groups marked [keep only latest]: if there are several certificates of that kind, put ONLY the most recent one (latest issue or validity date) in the group, and list the pages of the older ones in "superseded".
+Groups marked [check validity]: give that group a "certificate" object: "valid_until" and "issue_date" as YYYY-MM-DD read from the certificate in the group (dates in Pakistan are usually written day/month/year, so 05-03-2027 is 5 March 2027), "page" (its page number), and "evidence" (the date text exactly as printed). Use null for a date that cannot be read. Never guess a date.
+Keep these two different: a PMDC registration certificate (licence with registration number and validity) is NOT a PMDC eligibility / recognition of experience letter.`;
+}
+
+function systemPrompt(level: GroupingLevel, hint: RegroupHint, rules: GroupRules | null = null) {
+  const shape = rules
+    ? `{"people": ["Full Name"], "groups": [{"name": "Group Name", "pages": [1, 2], "confidence": "high", "reason": "...", "documents": [{"title": "Document title", "pages": [1, 2]}], "certificate": {"valid_until": "2027-03-05", "issue_date": "2022-03-06", "page": 2, "evidence": "Valid upto 05-03-2027"}}], "unclassified": [{"page": 3, "reason": "..."}], "excluded": [{"page": 9, "topic": "Research papers"}], "superseded": [{"page": 4, "group": "PMDC", "reason": "Older certificate"}]}
+("certificate" only for groups marked [check validity].)`
+    : `{"people": ["Full Name"], "groups": [{"name": "Group Name", "pages": [1, 2], "confidence": "high", "reason": "...", "documents": [{"title": "Document title", "pages": [1, 2]}]}], "unclassified": [{"page": 3, "reason": "..."}], "missing_documents": ["..."]}`;
   return `You organise scanned documents (often personnel / HR files) into groups. Each group becomes one PDF.
 
 You receive every page with its number, the text read from it by OCR (OCR text can contain errors), notes such as "text: poor", and for some hard-to-read pages a small image.
@@ -79,20 +114,24 @@ ${
 ${hint === 'broader' ? '   The user asked for FEWER, BROADER groups: merge related kinds of documents.\n' : ''}${
     hint === 'finer' ? '   The user asked for MORE, MORE SPECIFIC groups: split broad groups into specific kinds of documents.\n' : ''
   }
+${rules ? rulesText(rules) + '\n' : ''}
 Rules:
-- Decide the number of groups and their names from the content. There is no fixed list.
-- Names: short, clear English titles in Title Case, at most 6 words, usable as file names, e.g. "Experience Certificates", "CNIC", "Curriculum Vitae", "Appointment Letter", "Probation Appraisal". No page numbers or dates in names.
+- ${rules ? 'For documents outside the groups listed above, decide' : 'Decide'} the number of groups and their names from the content.${rules ? '' : ' There is no fixed list.'}
+- Names: short, clear English titles in Title Case, at most 6 words, usable as file names, e.g. "Experience Certificates", "CNIC", "Curriculum Vitae". No page numbers or dates in names.
 - If the pages belong to two or more different people, start each group name with the person's name, e.g. "Ali Khan - CV".
 - Never split one document across groups. Keep pages in their original order.
-- Every page number must appear exactly once: in one group, or in "unclassified" if you cannot tell what it is (blank pages, unreadable pages, unrelated pages).
+- Every page number must appear exactly once: in one group, or in "unclassified" if you cannot tell what it is (blank pages, unreadable pages, unrelated pages)${rules ? ', or in "excluded" or "superseded" as described above' : ''}.
 - A page marked "possible duplicate" usually belongs in the same group as the page it duplicates.
 - Ignore scanner watermarks such as "Scanned with CamScanner", stamps and signatures when deciding.
 - confidence: "high" when clear, "medium" when likely, "low" when guessing.
 - reason: one short sentence (max 20 words) saying why these pages belong together.
-- missing_documents: documents usually found in this kind of file that you did NOT find (for example a degree, CNIC, domicile, experience letter). Empty list if this is not a personnel file or nothing obvious is missing. At most 10.
-
+${
+  rules
+    ? ''
+    : '- missing_documents: documents usually found in this kind of file that you did NOT find (for example a degree, CNIC, domicile, experience letter). Empty list if this is not a personnel file or nothing obvious is missing. At most 10.\n'
+}
 Reply with JSON only, exactly in this shape:
-{"people": ["Full Name"], "groups": [{"name": "Group Name", "pages": [1, 2], "confidence": "high", "reason": "...", "documents": [{"title": "Document title", "pages": [1, 2]}]}], "unclassified": [{"page": 3, "reason": "..."}], "missing_documents": ["..."]}`;
+${shape}`;
 }
 
 export function snippet(text: string) {
@@ -122,11 +161,11 @@ function batches(pages: AiPage[]): AiPage[][] {
 const imagePages = (batch: AiPage[], sendImages: boolean) => (sendImages ? batch.filter((p) => p.hard).slice(0, MAX_IMAGES_PER_REQUEST) : []);
 
 /** Approximate size of the request, shown before sending. */
-export function estimate(pages: AiPage[], opts: { provider: ProviderId; sendImages: boolean; existingGroups: string[] }) {
+export function estimate(pages: AiPage[], opts: { provider: ProviderId; sendImages: boolean; existingGroups: string[]; rules?: GroupRules | null }) {
   let chars = 0;
   let images = 0;
   for (const b of batches(pages)) {
-    chars += systemPrompt('type', null).length + 400 + opts.existingGroups.join(', ').length;
+    chars += systemPrompt('type', null, opts.rules ?? null).length + 400 + opts.existingGroups.join(', ').length;
     chars += b.map(pageBlock).join('\n\n').length;
     images += imagePages(b, opts.sendImages).length;
   }
@@ -139,9 +178,11 @@ export function estimate(pages: AiPage[], opts: { provider: ProviderId; sendImag
 
 interface RawReply {
   people?: unknown;
-  groups?: { name?: unknown; pages?: unknown; confidence?: unknown; reason?: unknown; documents?: unknown }[];
+  groups?: { name?: unknown; pages?: unknown; confidence?: unknown; reason?: unknown; documents?: unknown; certificate?: unknown }[];
   unclassified?: unknown;
   missing_documents?: unknown;
+  excluded?: unknown;
+  superseded?: unknown;
 }
 
 export function parseReply(text: string): RawReply {
@@ -172,6 +213,13 @@ export function cleanName(raw: unknown, fallback: string) {
   return s.length > 60 ? s.slice(0, 57).trimEnd() + '…' : s;
 }
 
+const isoDate = (v: unknown) => {
+  const s = String(v ?? '').trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+};
+
+const pageOf = (u: unknown) => Number(typeof u === 'object' && u ? (u as { page?: unknown }).page : u);
+
 const toNumbers = (v: unknown): number[] =>
   Array.isArray(v) ? v.map((x) => Number(typeof x === 'object' && x ? (x as { page?: unknown }).page : x)).filter((x) => Number.isInteger(x)) : [];
 
@@ -192,12 +240,22 @@ export function repair(raw: RawReply, batch: AiPage[]) {
       if (!cur || rank > cur.rank) owner.set(n, { gi, rank });
     }
     const docs = Array.isArray(g.documents) ? (g.documents as { title?: unknown; pages?: unknown }[]) : [];
+    const c = g.certificate && typeof g.certificate === 'object' ? (g.certificate as Record<string, unknown>) : null;
+    const certificate: CertInfo | undefined = c
+      ? {
+          validUntil: isoDate(c.valid_until),
+          issueDate: isoDate(c.issue_date),
+          evidence: String(c.evidence ?? '').slice(0, 120),
+          pageId: byN.get(pageOf(c))?.id,
+        }
+      : undefined;
     return {
       name: cleanName(g.name, `Group ${gi + 1}`),
       pages,
       confidence,
       reason: String(g.reason ?? '').slice(0, 200),
       documents: docs.map((d) => ({ title: cleanName(d.title, 'Document'), pages: toNumbers(d.pages).filter((n) => byN.has(n)) })),
+      certificate,
     };
   });
 
@@ -226,7 +284,17 @@ export function repair(raw: RawReply, batch: AiPage[]) {
       prev.pageIds.push(...ids);
       prev.documents.push(...docs);
       if (CONF_RANK[g.confidence] < CONF_RANK[prev.confidence]) prev.confidence = g.confidence;
-    } else merged.set(key, { name: g.name, pageIds: ids, confidence: g.confidence, reason: g.reason, documents: docs, order: Math.min(...mine) });
+      if (g.certificate && (!prev.certificate || (g.certificate.validUntil ?? '') > (prev.certificate.validUntil ?? ''))) prev.certificate = g.certificate;
+    } else
+      merged.set(key, {
+        name: g.name,
+        pageIds: ids,
+        confidence: g.confidence,
+        reason: g.reason,
+        documents: docs,
+        certificate: g.certificate,
+        order: Math.min(...mine),
+      });
   });
 
   // Pages in original order inside each group; groups ordered by their first page.
@@ -235,15 +303,35 @@ export function repair(raw: RawReply, batch: AiPage[]) {
     .sort((a, b) => a.order - b.order)
     .map(({ order: _o, ...g }) => ({ ...g, pageIds: [...new Set(g.pageIds)].sort((a, b) => pos.get(a)! - pos.get(b)!) }));
 
+  // A page listed in a group stays there; otherwise "excluded" (not needed), then "superseded"
+  // (older certificate), then unclassified.
   const placed = new Set(out.flatMap((g) => g.pageIds));
+  const excluded: { pageId: string; topic: string }[] = [];
+  const superseded: { pageId: string; group: string; reason: string }[] = [];
+  const taken = new Set(placed);
+  if (Array.isArray(raw.excluded))
+    for (const e of raw.excluded as unknown[]) {
+      const p = byN.get(pageOf(e));
+      if (!p || taken.has(p.id)) continue;
+      taken.add(p.id);
+      excluded.push({ pageId: p.id, topic: String((e as { topic?: unknown })?.topic ?? 'Not needed').slice(0, 80) });
+    }
+  if (Array.isArray(raw.superseded))
+    for (const e of raw.superseded as unknown[]) {
+      const p = byN.get(pageOf(e));
+      if (!p || taken.has(p.id)) continue;
+      taken.add(p.id);
+      const o = (e ?? {}) as { group?: unknown; reason?: unknown };
+      superseded.push({ pageId: p.id, group: cleanName(o.group, 'Certificate'), reason: String(o.reason ?? 'Older certificate').slice(0, 150) });
+    }
   const unclassified = batch
-    .filter((p) => !placed.has(p.id))
+    .filter((p) => !taken.has(p.id))
     .map((p) => ({ pageId: p.id, reason: reasons.get(p.n) || (owner.has(p.n) ? 'Not identified' : 'Not placed by the AI') }));
 
   const strings = (v: unknown, max: number) =>
     Array.isArray(v) ? [...new Set(v.map((x) => String(x).trim()).filter(Boolean))].slice(0, max).map((x) => x.slice(0, 100)) : [];
 
-  return { groups: out, unclassified, people: strings(raw.people, 20), missing: strings(raw.missing_documents, 10) };
+  return { groups: out, unclassified, excluded, superseded, people: strings(raw.people, 20), missing: strings(raw.missing_documents, 10) };
 }
 
 /* ---------- Run ---------- */
@@ -261,6 +349,8 @@ export async function runGrouping(pages: AiPage[], o: RunOptions): Promise<AiRun
   const result: AiRunResult = {
     groups: [],
     unclassified: [],
+    excluded: [],
+    superseded: [],
     people: [],
     missing: [],
     warnings: [],
@@ -317,7 +407,7 @@ export async function runGrouping(pages: AiPage[], o: RunOptions): Promise<AiRun
       }
       o.onStatus(`Waiting for the AI${label}…`);
       try {
-        const reply = await send(o.provider, o.key, o.model, systemPrompt(o.level, o.hint), content, o.signal);
+        const reply = await send(o.provider, o.key, o.model, systemPrompt(o.level, o.hint, o.rules), content, o.signal);
         result.requests++;
         result.inputTokens += reply.inputTokens ?? 0;
         result.outputTokens += reply.outputTokens ?? 0;
@@ -330,9 +420,12 @@ export async function runGrouping(pages: AiPage[], o: RunOptions): Promise<AiRun
           if (same) {
             same.pageIds.push(...g.pageIds);
             same.documents.push(...g.documents);
+            if (g.certificate && (!same.certificate || (g.certificate.validUntil ?? '') > (same.certificate.validUntil ?? ''))) same.certificate = g.certificate;
           } else result.groups.push(g);
         }
         result.unclassified.push(...fixed.unclassified);
+        result.excluded.push(...fixed.excluded);
+        result.superseded.push(...fixed.superseded);
         result.people = [...new Set([...result.people, ...fixed.people])];
         result.missing = [...new Set([...result.missing, ...fixed.missing])].slice(0, 10);
         break;

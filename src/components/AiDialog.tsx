@@ -3,6 +3,8 @@ import { Modal } from './Modal';
 import { AiError, PROVIDERS, listModels, pickDefaultModel, providerInfo, type ModelInfo, type ProviderId } from '../lib/ai/providers';
 import { CONFIRM_ABOVE_TOKENS, estimate, runGrouping, type AiPage, type AiRunResult, type RegroupHint } from '../lib/ai/grouping';
 import { forgetKey, loadKey, loadSettings, maskKey, saveKey, saveSettings, type AiSettings } from '../lib/ai/settings';
+import { loadRules, saveRules, type GroupRules } from '../lib/ai/rules';
+import GroupRulesDialog from './GroupRulesDialog';
 
 export type AiMode = 'ungrouped' | 'redo' | 'all';
 
@@ -41,7 +43,7 @@ export default function AiDialog({
   plan: (mode: AiMode) => AiPlan;
   hint: RegroupHint;
   getImage: (page: AiPage) => Promise<{ mime: string; base64: string }>;
-  onDone: (r: AiRunResult, mode: AiMode, info: { provider: ProviderId; model: string }) => void;
+  onDone: (r: AiRunResult, mode: AiMode, info: { provider: ProviderId; model: string; rules: GroupRules | null }) => void;
   onClose: () => void;
 }) {
   const [settings, setSettings] = useState<AiSettings>(loadSettings);
@@ -58,6 +60,9 @@ export default function AiDialog({
   const [running, setRunning] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const abort = useRef<AbortController | null>(null);
+  const [rules, setRules] = useState<GroupRules>(loadRules);
+  const [editRules, setEditRules] = useState(false);
+  const activeRules = rules.enabled ? rules : null;
 
   const update = (patch: Partial<AiSettings>) =>
     setSettings((s) => {
@@ -109,8 +114,8 @@ export default function AiDialog({
   const model = settings.models[provider] ?? '';
   const p = useMemo(() => plan(mode), [plan, mode]);
   const est = useMemo(
-    () => estimate(p.pages, { provider, sendImages: settings.sendImages, existingGroups: p.existingGroups }),
-    [p, provider, settings.sendImages],
+    () => estimate(p.pages, { provider, sendImages: settings.sendImages, existingGroups: p.existingGroups, rules: activeRules }),
+    [p, provider, settings.sendImages, activeRules],
   );
   const big = est.inputTokens > CONFIRM_ABOVE_TOKENS;
   const readingDone = readStatus.done >= readStatus.total;
@@ -131,11 +136,12 @@ export default function AiDialog({
         sendImages: settings.sendImages,
         existingGroups: p.existingGroups,
         hint,
+        rules: activeRules,
         getImage,
         onStatus: setRunning,
         signal: abort.current.signal,
       });
-      onDone(r, mode, { provider, model });
+      onDone(r, mode, { provider, model, rules: activeRules });
     } catch (e) {
       const err = e as AiError;
       if (err.kind !== 'cancelled') setError(err.message || String(e));
@@ -295,6 +301,32 @@ export default function AiDialog({
           {/* 3. Options */}
           <section>
             <h3 className="mb-2 font-semibold text-slate-800">3. What and how</h3>
+            <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-violet-200 bg-violet-50 p-2.5" data-testid="rules-box">
+              <label className="flex cursor-pointer items-center gap-2 font-medium">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 accent-violet-700"
+                  checked={rules.enabled}
+                  onChange={(e) => {
+                    const n = { ...rules, enabled: e.target.checked };
+                    setRules(n);
+                    saveRules(n);
+                  }}
+                />
+                Use HR group rules
+              </label>
+              <span className="text-xs text-slate-600">
+                {rules.enabled
+                  ? `${rules.groups.length} groups (${rules.groups
+                      .slice(0, 4)
+                      .map((g) => g.name)
+                      .join(', ')}${rules.groups.length > 4 ? '…' : ''})${rules.excluded.length ? `; not needed: ${rules.excluded.length} topics` : ''}`
+                  : 'Off: the AI decides all groups freely.'}
+              </span>
+              <button className="ml-auto text-sm font-medium text-violet-800 underline" onClick={() => setEditRules(true)}>
+                Edit rules
+              </button>
+            </div>
             {modes.length > 1 && (
               <div className="mb-3 space-y-1.5">
                 {modes.map((m) => (
@@ -371,6 +403,16 @@ export default function AiDialog({
             </label>
           </section>
         </div>
+      )}
+      {editRules && (
+        <GroupRulesDialog
+          rules={rules}
+          onSave={(n) => {
+            setRules(n);
+            setEditRules(false);
+          }}
+          onClose={() => setEditRules(false)}
+        />
       )}
     </Modal>
   );

@@ -66,6 +66,25 @@ Click a count to show only those pages. In the side preview, **Show text** displ
 - **Checks:** every page ends in exactly one group or in *Unclassified — check manually*, with the reason. Groups with low confidence are highlighted. Possibly missing documents are listed as AI suggestions.
 - Large uploads (over 120 pages) are sent in parts of 100 pages.
 
+### HR group rules
+
+AI grouping uses the **group rules** (switch *Use HR group rules* in the AI window; **Edit rules** to change them). Default rules:
+
+| Group | Notes |
+|---|---|
+| Office Order | |
+| Faculty Registration Certificate (FRC) | only the latest certificate is kept; validity checked |
+| Appointment & Renewal | |
+| PMDC | registration certificate (not the eligibility letter); only the latest kept; validity checked |
+| Recognition of Experience | PMDC eligibility; one group per designation, e.g. "Recognition of Experience - Associate Professor" |
+| Joining Report, Job Description, CV, Educational Documents, Hiring Requisition Form, Onboarding Kit, Medical Fitness Form | |
+
+- **Not needed:** research papers, publications, conference papers. These pages are left out of all groups and listed in the AI summary.
+- **Other documents** get their own groups (can be switched off: they then go to *Unclassified*).
+- **Certificate validity:** the AI reads the "valid until" date; the tool marks it **Expired**, **Expires in N days** (within 90 days, adjustable) or **Valid**, on the group, in the summary and in a notice under the groups bar. Older certificates are left out and listed. Dates are read from scans: confirm them on the certificate.
+- **Required documents not found** lists required groups that were not found.
+- Rules are saved on each computer; **Export** / **Import** share them between computers.
+
 ## Size limits and compression
 
 - **Default limit**: set in the header (3 MB initially). Each group can use the default, its own limit, or no limit.
