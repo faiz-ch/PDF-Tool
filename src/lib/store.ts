@@ -5,14 +5,15 @@
  *   files   the uploaded files (images already converted to PDF)
  *   thumbs  rendered thumbnails, so pages appear instantly after a reload
  *   state   pages, rotations, groups and settings
+ *   analysis text read from each page, so it is never read twice
  *
  * Saved work expires 7 days after the last change, and "Start over" erases it at once,
  * because these are often personal documents on shared office computers.
  */
-import type { Group, LimitSetting, PageItem, Source } from './types';
+import type { Group, LimitSetting, PageAnalysis, PageItem, Source } from './types';
 
 const DB_NAME = 'pdf-grouper';
-const DB_VERSION = 1;
+const DB_VERSION = 2; // 2: adds page analysis (OCR text)
 const STATE_KEY = 'session';
 export const EXPIRY_DAYS = 7;
 const EXPIRY_MS = EXPIRY_DAYS * 24 * 60 * 60 * 1000;
@@ -38,6 +39,7 @@ export interface Restored {
   state: SavedState;
   sources: Source[];
   thumbs: Map<string, Blob>; // key: thumbKey()
+  analyses: Map<string, PageAnalysis>; // key: thumbKey()
   missingFiles: number;
 }
 
@@ -62,7 +64,7 @@ function openDb(): Promise<IDBDatabase> {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
-        for (const name of ['files', 'thumbs', 'state']) if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
+        for (const name of ['files', 'thumbs', 'state', 'analysis']) if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error ?? new Error('Saving is blocked in this browser window.'));
@@ -151,14 +153,27 @@ export async function saveThumbs(items: { key: string; blob: Blob }[]): Promise<
   });
 }
 
+export async function saveAnalyses(items: { key: string; analysis: PageAnalysis }[]): Promise<void> {
+  if (items.length === 0) return;
+  await run(['analysis'], 'readwrite', (tx) => {
+    const st = tx.objectStore('analysis');
+    for (const it of items) st.put(it.analysis, it.key);
+  });
+}
+
+/** Forgets all page analysis (used when the reading language changes). */
+export async function clearAnalyses(): Promise<void> {
+  await run(['analysis'], 'readwrite', (tx) => tx.objectStore('analysis').clear());
+}
+
 export async function saveState(state: SavedState): Promise<void> {
   await run(['state'], 'readwrite', (tx) => tx.objectStore('state').put(state, STATE_KEY));
 }
 
 /** Erases everything saved by the tool on this computer. */
 export async function clearAll(): Promise<void> {
-  await run(['files', 'thumbs', 'state'], 'readwrite', (tx) => {
-    for (const n of ['files', 'thumbs', 'state']) tx.objectStore(n).clear();
+  await run(['files', 'thumbs', 'state', 'analysis'], 'readwrite', (tx) => {
+    for (const n of ['files', 'thumbs', 'state', 'analysis']) tx.objectStore(n).clear();
   });
 }
 
@@ -166,12 +181,16 @@ export async function clearAll(): Promise<void> {
 export async function pruneFiles(keepSourceIds: Set<string>): Promise<void> {
   const files = await getAll<SavedFile>('files');
   const thumbs = await getAll<Blob>('thumbs');
+  const analyses = await getAll<PageAnalysis>('analysis');
+  const unused = (key: IDBValidKey) => !keepSourceIds.has(String(key).split(':')[0]);
   const dropFiles = files.filter((f) => !keepSourceIds.has(String(f.key)));
-  const dropThumbs = thumbs.filter((t) => !keepSourceIds.has(String(t.key).split(':')[0]));
-  if (!dropFiles.length && !dropThumbs.length) return;
-  await run(['files', 'thumbs'], 'readwrite', (tx) => {
+  const dropThumbs = thumbs.filter((t) => unused(t.key));
+  const dropAnalyses = analyses.filter((a) => unused(a.key));
+  if (!dropFiles.length && !dropThumbs.length && !dropAnalyses.length) return;
+  await run(['files', 'thumbs', 'analysis'], 'readwrite', (tx) => {
     for (const f of dropFiles) tx.objectStore('files').delete(f.key);
     for (const t of dropThumbs) tx.objectStore('thumbs').delete(t.key);
+    for (const a of dropAnalyses) tx.objectStore('analysis').delete(a.key);
   });
 }
 
@@ -207,12 +226,15 @@ export async function loadSession(): Promise<Restored | null> {
   const have = new Set(sources.map((s) => s.id));
   const thumbs = new Map<string, Blob>();
   for (const t of await getAll<Blob>('thumbs')) if (have.has(String(t.key).split(':')[0])) thumbs.set(String(t.key), t.value);
+  const analyses = new Map<string, PageAnalysis>();
+  for (const a of await getAll<PageAnalysis>('analysis'))
+    if (have.has(String(a.key).split(':')[0]) && a.value?.v === 1) analyses.set(String(a.key), a.value);
 
   // Pages whose file could not be stored are dropped, and so are their places in groups.
   const pages = state.pages.filter((p) => have.has(p.sourceId));
   const live = new Set(pages.map((p) => p.id));
   const groups = state.groups.map((g) => ({ ...g, pageIds: g.pageIds.filter((id) => live.has(id)) }));
-  return { state: { ...state, pages, groups }, sources, thumbs, missingFiles };
+  return { state: { ...state, pages, groups }, sources, thumbs, analyses, missingFiles };
 }
 
 /**

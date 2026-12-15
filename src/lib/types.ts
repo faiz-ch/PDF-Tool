@@ -18,6 +18,24 @@ export interface PageItem {
   thumb?: string; // object URL of the rendered thumbnail
   thumbError?: boolean; // rendering failed
   aspect: number; // height / width, for placeholder sizing
+  autoRotated?: boolean; // turned upright automatically after reading its text
+  userRotated?: boolean; // rotated by hand, so automatic rotation leaves it alone
+}
+
+/** What reading a page's text found (saved, so a reload does not read it again). */
+export interface PageAnalysis {
+  v: 1;
+  lang: string; // OCR languages used, e.g. "eng" or "eng+urd"
+  text: string; // recognised text (trimmed)
+  conf: number; // OCR confidence 0-100
+  words: number; // words of 3+ letters
+  common: number; // common English words found, a sign the text was read correctly
+  rotation: Rotation; // clockwise turn that makes the page upright (0 if already upright)
+  mean: number; // average brightness 0-255
+  ink: number; // share of dark pixels
+  blank: boolean;
+  dark: boolean;
+  hard: boolean; // little readable text: handwriting, poor scan, photo or non-English
 }
 
 /** Size limit: 'default' follows the global limit, null means no limit, number is MB. */

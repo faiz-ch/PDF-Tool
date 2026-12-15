@@ -15,11 +15,15 @@
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
     "@jspawn/ghostscript-wasm": "^0.0.2",
+    "@tesseract.js-data/eng": "^1.0.0",
+    "@tesseract.js-data/osd": "^1.0.0",
+    "@tesseract.js-data/urd": "^1.0.0",
     "jszip": "^3.10.2",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^6.3.289",
     "react": "^19.2.8",
-    "react-dom": "^19.2.8"
+    "react-dom": "^19.2.8",
+    "tesseract.js": "^7.0.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

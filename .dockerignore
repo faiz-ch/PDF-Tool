@@ -4,3 +4,4 @@ public/gs/gs.js
 public/gs/gs.wasm
 .git
 *.log
+public/ocr

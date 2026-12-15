@@ -15,7 +15,7 @@ import { openOnMainThread, renderOnMainThread, forgetMainThreadDoc } from './pdf
 import type { RenderRequest, RenderResponse } from './render-worker';
 import type { Source } from './types';
 
-export const PRIORITY = { PREVIEW: 0, PREFETCH: 1, VISIBLE: 2, BACKGROUND: 3 } as const;
+export const PRIORITY = { PREVIEW: 0, PREFETCH: 1, VISIBLE: 2, BACKGROUND: 3, OCR: 4 } as const;
 export type Priority = (typeof PRIORITY)[keyof typeof PRIORITY];
 
 export interface RenderOut {

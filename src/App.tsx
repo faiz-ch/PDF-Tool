@@ -4,13 +4,15 @@ import { PreviewModal, type PreviewSelection } from './components/Modal';
 import SidePreview from './components/SidePreview';
 import GroupsBar from './components/GroupsBar';
 import { usePreviewKeys } from './components/PageView';
+import AnalysisBar, { FlagIcons, type FlagKind, type PageFlags } from './components/AnalysisBar';
+import { CancelledOcr, findDuplicates, ocr, type OcrState } from './lib/ocr';
 import GroupEditor from './components/GroupEditor';
 import LimitSelect from './components/LimitSelect';
 import ResultsModal from './components/ResultsModal';
 import { buildPdf, fileToSource, forgetEditDoc, isSupported, nextRotation, uid } from './lib/pdf';
 import { PRIORITY, isCancelled, previews, renderer, type RenderJob } from './lib/renderer';
 import { fileNamesFor, generateGroup } from './lib/generate';
-import type { Group, GroupResult, LimitSetting, PageItem, Source } from './lib/types';
+import type { Group, GroupResult, LimitSetting, PageAnalysis, PageItem, Source } from './lib/types';
 import {
   EXPIRY_DAYS,
   acquireTabLock,
@@ -19,7 +21,9 @@ import {
   hasRoomFor,
   isQuotaError,
   loadSession,
+  clearAnalyses,
   pruneFiles,
+  saveAnalyses,
   saveFile,
   saveState,
   saveThumbs,
@@ -31,6 +35,8 @@ import {
 const THUMB_WIDTH = 260;
 const HOVER_DELAY_MS = 250; // mouse must rest this long on a page before the side preview shows it
 const PANEL_SETTING = 'pdf-grouper.preview-panel';
+const AUTO_ANALYSE_SETTING = 'pdf-grouper.auto-read';
+const URDU_SETTING = 'pdf-grouper.read-urdu';
 const WIDE_MIN_PX = 1024; // narrower screens use the 🔍 button and the preview window instead
 
 function readSetting(key: string) {
@@ -88,6 +94,18 @@ export default function App() {
   const [sideLocked, setSideLocked] = useState(false);
   const [sideNaming, setSideNaming] = useState(false);
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Page check (OCR): text, orientation, blank / dark / hard-to-read pages, possible duplicates
+  const [analyses, setAnalyses] = useState<Record<string, PageAnalysis>>({});
+  const [ocrState, setOcrState] = useState<OcrState>(ocr.state);
+  const [ocrFailed, setOcrFailed] = useState<Set<string>>(new Set());
+  const [autoAnalyse, setAutoAnalyse] = useState(() => readSetting(AUTO_ANALYSE_SETTING) !== 'off');
+  const [urdu, setUrdu] = useState(() => readSetting(URDU_SETTING) === 'on');
+  const [analyseRequested, setAnalyseRequested] = useState(false);
+  const [flagFilter, setFlagFilter] = useState<FlagKind | null>(null);
+  const ocrQueued = useRef(new Set<string>());
+  const analysisSaveQueue = useRef<{ key: string; analysis: PageAnalysis }[]>([]);
+  const analysisSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const sourceMap = useMemo(() => new Map(sources.map((s) => [s.id, s])), [sources]);
   const pageMap = useMemo(() => new Map(pool.map((p) => [p.id, p])), [pool]);
@@ -345,8 +363,9 @@ export default function App() {
     return add.length;
   };
 
+  // A page turned by hand is left alone by automatic rotation.
   const rotatePage = (pageId: string, rotation: PageItem['rotation']) =>
-    setPool((ps) => ps.map((p) => (p.id === pageId ? { ...p, rotation } : p)));
+    setPool((ps) => ps.map((p) => (p.id === pageId ? { ...p, rotation, userRotated: true, autoRotated: false } : p)));
 
   const groupCount = useMemo(() => {
     const m = new Map<string, number>();
@@ -402,6 +421,13 @@ export default function App() {
     pool.forEach((p) => p.thumb?.startsWith('blob:') && URL.revokeObjectURL(p.thumb));
     jobs.current.forEach((j) => j.cancel());
     jobs.current.clear();
+    ocr.cancel();
+    ocrQueued.current.clear();
+    analysisSaveQueue.current = [];
+    setAnalyses({});
+    setOcrFailed(new Set());
+    setFlagFilter(null);
+    setAnalyseRequested(false);
     visible.current.clear();
     previews.clear();
     sources.forEach((s) => {
@@ -465,6 +491,10 @@ export default function App() {
           const restoredGroups = r.state.groups.map((g) => ({ ...g, pageIds: g.pageIds.filter((id) => pageIds.has(id)) }));
           opened.forEach((x) => savedFiles.current.add(x.id));
           r.thumbs.forEach((_, k) => savedThumbs.current.add(k));
+          const lang = readSetting(URDU_SETTING) === 'on' ? 'eng+urd' : 'eng';
+          const restoredAnalyses: Record<string, PageAnalysis> = {};
+          r.analyses.forEach((a, k) => a.lang === lang && (restoredAnalyses[k] = a));
+          setAnalyses((cur) => ({ ...restoredAnalyses, ...cur }));
           // Newly added files (if any were dropped in while restoring) stay after the restored ones.
           setSources((cur) => [...opened, ...cur]);
           setPool((cur) => [...pages, ...cur]);
@@ -574,6 +604,124 @@ export default function App() {
     (i) => pool[i] && setSideId(pool[i].id),
     togglePage,
   );
+
+  /* ---------- Page check (OCR) ---------- */
+
+  useEffect(() => ocr.onState(setOcrState), []);
+  useEffect(() => {
+    ocr.setLanguage(urdu ? 'eng+urd' : 'eng');
+  }, [urdu]);
+
+  const flushAnalysisSaves = useCallback(() => {
+    analysisSaveTimer.current = null;
+    const batch = analysisSaveQueue.current.splice(0);
+    if (canSave.current && batch.length) saveAnalyses(batch).catch(() => {});
+  }, []);
+
+  const onAnalysed = useCallback(
+    (key: string, a: PageAnalysis) => {
+      setAnalyses((cur) => ({ ...cur, [key]: a }));
+      analysisSaveQueue.current.push({ key, analysis: a });
+      if (!analysisSaveTimer.current) analysisSaveTimer.current = setTimeout(flushAnalysisSaves, 1500);
+      // Turn sideways pages upright, unless the user has already turned the page by hand.
+      if (a.rotation !== 0)
+        setPool((ps) =>
+          ps.map((p) =>
+            thumbKey(p.sourceId, p.pageIndex) === key && !p.userRotated && p.rotation === 0
+              ? { ...p, rotation: a.rotation, autoRotated: true }
+              : p,
+          ),
+        );
+    },
+    [flushAnalysisSaves],
+  );
+
+  // Queue every page that has not been read yet (automatically, or after "Read text").
+  useEffect(() => {
+    if (restoring || !(autoAnalyse || analyseRequested)) return;
+    for (const p of pool) {
+      const key = thumbKey(p.sourceId, p.pageIndex);
+      if (analyses[key] || ocrQueued.current.has(key) || ocrFailed.has(key)) continue;
+      const src = sourceMap.get(p.sourceId);
+      if (!src) continue;
+      ocrQueued.current.add(key);
+      ocr
+        .analyse(key, src, p.pageIndex)
+        .then((a) => onAnalysed(key, a))
+        .catch((e) => {
+          if (e instanceof CancelledOcr) return;
+          console.error('Page check failed', e);
+          setOcrFailed((f) => new Set(f).add(key));
+        })
+        .finally(() => ocrQueued.current.delete(key));
+    }
+  }, [pool, sourceMap, analyses, ocrFailed, restoring, autoAnalyse, analyseRequested, onAnalysed]);
+
+  const changeUrdu = (on: boolean) => {
+    setUrdu(on);
+    writeSetting(URDU_SETTING, on ? 'on' : 'off');
+    ocr.cancel();
+    ocrQueued.current.clear();
+    setAnalyses({});
+    setOcrFailed(new Set());
+    if (canSave.current) clearAnalyses().catch(() => {});
+  };
+
+  const changeAutoAnalyse = (on: boolean) => {
+    setAutoAnalyse(on);
+    writeSetting(AUTO_ANALYSE_SETTING, on ? 'on' : 'off');
+    if (!on && !analyseRequested) {
+      ocr.cancel();
+      ocrQueued.current.clear();
+    }
+  };
+
+  const analysisOf = useCallback((p: PageItem) => analyses[thumbKey(p.sourceId, p.pageIndex)], [analyses]);
+
+  // Possible duplicates: pages whose words largely match.
+  const duplicateSets = useMemo(
+    () => findDuplicates(pool.map((p) => ({ id: p.id, text: analysisOf(p)?.text ?? '' }))),
+    [pool, analysisOf],
+  );
+
+  const pageFlags = useMemo(() => {
+    const m = new Map<string, PageFlags>();
+    for (const p of pool) {
+      const a = analysisOf(p);
+      m.set(p.id, { rotated: p.autoRotated, blank: a?.blank, dark: a?.dark, hard: a?.hard });
+    }
+    for (const set of duplicateSets)
+      for (const id of set) {
+        const others = set.filter((x) => x !== id).map((x) => {
+          const q = pageMap.get(x);
+          return q ? pageLabel(q) : '';
+        });
+        m.set(id, { ...m.get(id), duplicateOf: others });
+      }
+    return m;
+  }, [pool, analysisOf, duplicateSets, pageMap, pageLabel]);
+
+  const flagCounts = useMemo(() => {
+    const c: Record<FlagKind, number> = { rotated: 0, duplicate: 0, blank: 0, dark: 0, hard: 0 };
+    pageFlags.forEach((f) => {
+      if (f.rotated) c.rotated++;
+      if (f.duplicateOf?.length) c.duplicate++;
+      if (f.blank) c.blank++;
+      if (f.dark) c.dark++;
+      if (f.hard) c.hard++;
+    });
+    return c;
+  }, [pageFlags]);
+
+  const matchesFilter = (id: string) => {
+    if (!flagFilter) return true;
+    const f = pageFlags.get(id);
+    if (!f) return false;
+    return flagFilter === 'duplicate' ? !!f.duplicateOf?.length : !!f[flagFilter];
+  };
+
+  const analysedCount = pool.filter((p) => analysisOf(p)).length;
+  const failedCount = pool.filter((p) => ocrFailed.has(thumbKey(p.sourceId, p.pageIndex))).length;
 
   const previewSelection: PreviewSelection = {
     selectedIds: selected,
@@ -773,8 +921,32 @@ export default function App() {
                   </div>
                 )}
               </div>
+              <AnalysisBar
+                state={ocrState}
+                done={analysedCount}
+                total={pool.length}
+                failed={failedCount}
+                counts={flagCounts}
+                filter={flagFilter}
+                onFilter={setFlagFilter}
+                autoAnalyse={autoAnalyse}
+                onAutoAnalyse={changeAutoAnalyse}
+                urdu={urdu}
+                onUrdu={changeUrdu}
+                onStart={() => {
+                  setAnalyseRequested(true);
+                  ocr.resume();
+                }}
+                onPause={() => ocr.pause()}
+                onResume={() => ocr.resume()}
+                onRetry={() => {
+                  setOcrFailed(new Set());
+                  ocr.retry();
+                }}
+              />
               <div className="grid grid-cols-2 gap-2 pb-28 sm:grid-cols-[repeat(auto-fill,minmax(140px,1fr))] sm:gap-3">
                 {pool.map((p, i) => {
+                  if (!matchesFilter(p.id)) return null;
                   const count = groupCount.get(p.id) ?? 0;
                   return (
                     <Thumb
@@ -786,6 +958,7 @@ export default function App() {
                       onClick={(e) => onPageClick(i, e)}
                       onHoverStart={sidePanelOn ? () => startHover(p.id) : undefined}
                       onHoverEnd={sidePanelOn ? endHover : undefined}
+                      overlay={<FlagIcons flags={pageFlags.get(p.id)} />}
                       badge={
                         count > 0 && (
                           <span
@@ -879,6 +1052,9 @@ export default function App() {
             onRotate={rotatePage}
             onCollapse={() => setPanel(true)}
             onNamingChange={setSideNaming}
+            analysis={sideIndex >= 0 ? analysisOf(pool[sideIndex]) : undefined}
+            flags={sideIndex >= 0 ? pageFlags.get(pool[sideIndex].id) : undefined}
+            analysing={ocrState.kind === 'running' || ocrState.kind === 'loading'}
           />
         ) : (
           panelPossible && (

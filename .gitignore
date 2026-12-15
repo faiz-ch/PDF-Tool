@@ -26,3 +26,5 @@ public/gs/gs.js
 public/gs/gs.wasm
 public/pdfjs/
 src/lib/pdfjs-worker.ts
+public/ocr/
+src/lib/ocr-paths.ts

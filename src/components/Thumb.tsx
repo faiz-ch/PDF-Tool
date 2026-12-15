@@ -15,6 +15,8 @@ interface Props {
   /** Mouse rests on / leaves the card (used for the hover preview). */
   onHoverStart?: (el: HTMLDivElement) => void;
   onHoverEnd?: () => void;
+  /** Extra marks drawn over the card (e.g. page check icons). */
+  overlay?: ReactNode;
 }
 
 /** Square thumbnail box so rotated pages always fit without layout jumps. */
@@ -30,6 +32,7 @@ export default function Thumb({
   cardRef,
   onHoverStart,
   onHoverEnd,
+  overlay,
 }: Props) {
   const box = size === 'md' ? 'h-40' : 'h-28';
   return (
@@ -70,6 +73,7 @@ export default function Thumb({
         </div>
       )}
       {badge && <div className="absolute right-1.5 top-1.5">{badge}</div>}
+      {overlay}
       {actions && (
         <div className="absolute inset-x-1.5 bottom-7 flex justify-center gap-1 opacity-0 transition group-hover:opacity-100 pointer-coarse:opacity-100">
           {actions}

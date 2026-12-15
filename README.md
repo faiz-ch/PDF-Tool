@@ -35,6 +35,17 @@ npm run dev
 - **Side preview** (right, on computers with a mouse and wide screens): rest the mouse on a page for a moment and it appears in the panel. The panel keeps the page when the mouse leaves; passing quickly over pages does not change it. Controls: **Select page** (or **Space**, or click the page), **Create group**, **Add to group…**, rotate, ← → (or arrow keys), 🔒 lock to keep one page, ⤢ full preview window, ⇥ hide the panel.
 - On phones, tablets and narrow windows, the 🔍 button on each page opens the preview window, which has the same select and group controls.
 
+## Page check (reading text)
+
+After files are added, every page is read on this computer with Tesseract OCR (nothing is uploaded). A progress bar shows the reading; it can be paused. Results are saved, so pages are never read twice.
+
+- **↻ Turned upright**: sideways or upside-down pages are turned automatically (pages you have turned by hand are left alone).
+- **⧉ Possible duplicates**: pages whose words largely match (the same document scanned twice, or another copy).
+- **▢ Blank** and **◐ Very dark** pages.
+- **✎ Hard to read**: handwriting, poor scans, photos or non-English text.
+
+Click a count to show only those pages. In the side preview, **Show text** displays the text read from the page. The ⚙ menu turns automatic reading off, or adds Urdu (slower). The text is used by AI grouping in the next phase.
+
 ## Autosave and caching
 
 - Work (files, page order, rotations, groups, size limits and thumbnails) is saved automatically in the browser's own storage on this computer and restored after a reload. Nothing is uploaded.
@@ -58,6 +69,8 @@ npm run dev
 | `src/App.tsx` | Main screen: page pool, selection, group panel |
 | `src/components/` | Thumbnails, group editor, preview, results, size-limit picker |
 | `src/lib/pdf.ts` | Loading files, rendering pages (pdf.js), building PDFs (pdf-lib), compression worker bridge |
+| `src/lib/ocr.ts` | Page check: OCR, orientation, blank / dark / hard-to-read, possible duplicates |
+| `src/lib/store.ts` | Autosave in the browser's database |
 | `src/lib/generate.ts` | Per-group generation pipeline, file naming, ZIP |
 | `public/gs/gs-worker.js` | Web worker that runs Ghostscript (WebAssembly) |
 | `scripts/copy-gs.mjs` | Copies the Ghostscript engine into `public/gs` before dev/build |

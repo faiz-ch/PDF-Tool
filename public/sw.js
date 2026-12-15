@@ -3,7 +3,7 @@
  * and still works without internet after the first visit. It never touches user files.
  *
  *   Page (index.html)      network first, saved copy when offline, so updates are seen at once
- *   /assets/  /pdfjs/      saved permanently (their names change whenever their content changes)
+ *   /assets/ /pdfjs/ /ocr/ saved permanently (their names change whenever their content changes)
  *   /gs/ (compression)     saved copy used at once, refreshed in the background
  *
  * The registration URL carries the build id (sw.js?v=...), so every deployment installs a
@@ -86,5 +86,6 @@ self.addEventListener('fetch', (event) => {
   if (request.mode === 'navigate') event.respondWith(networkFirst(request));
   else if (path.startsWith('/assets/')) event.respondWith(cacheFirst(request, APP_CACHE));
   else if (path.startsWith('/pdfjs/')) event.respondWith(cacheFirst(request, ENGINE_CACHE));
+  else if (path.startsWith('/ocr/')) event.respondWith(cacheFirst(request, ENGINE_CACHE));
   else if (path.startsWith('/gs/')) event.respondWith(staleWhileRevalidate(request, event));
 });

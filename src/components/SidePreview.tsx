@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { nextRotation } from '../lib/pdf';
-import type { PageItem, Source } from '../lib/types';
+import type { PageAnalysis, PageItem, Source } from '../lib/types';
+import { FLAG_INFO, flagKinds, flagText, type PageFlags } from './AnalysisBar';
 import { PageImage, SelectionControls, useNotice, usePageImage, type PreviewSelection } from './PageView';
 
 /**
@@ -21,6 +22,9 @@ export default function SidePreview({
   onRotate,
   onCollapse,
   onNamingChange,
+  analysis,
+  flags,
+  analysing,
 }: {
   list: PageItem[];
   index: number; // -1 when nothing has been pointed at yet
@@ -34,11 +38,15 @@ export default function SidePreview({
   onRotate: (pageId: string, r: PageItem['rotation']) => void;
   onCollapse: () => void;
   onNamingChange: (naming: boolean) => void;
+  analysis?: PageAnalysis;
+  flags?: PageFlags;
+  analysing?: boolean;
 }) {
   const page = index >= 0 ? list[index] : undefined;
   const { url, error } = usePageImage(page, sources, list, index);
   const [naming, setNamingState] = useState<string | null>(null);
   const [notice, setNotice] = useNotice();
+  const [showText, setShowText] = useState(false);
   const setNaming = (v: string | null) => {
     setNamingState(v);
     onNamingChange(v !== null);
@@ -83,7 +91,32 @@ export default function SidePreview({
 
       {page ? (
         <>
+          <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b bg-slate-50 px-3 py-1.5 text-xs text-slate-600" data-testid="page-info">
+            {analysis ? (
+              <>
+                <span title="How confident the text reader is">
+                  Text: {analysis.words} word{analysis.words === 1 ? '' : 's'} · {analysis.conf}% sure
+                </span>
+                {flags &&
+                  flagKinds(flags).map((k) => (
+                    <span key={k} className={`rounded px-1.5 py-0.5 font-medium text-white ${FLAG_INFO[k].cls}`} title={flagText(k, flags)}>
+                      {FLAG_INFO[k].icon} {k === 'duplicate' ? `duplicate of ${flags.duplicateOf?.join(', ')}` : FLAG_INFO[k].label}
+                    </span>
+                  ))}
+                <button className="ml-auto font-medium text-blue-700 hover:underline" onClick={() => setShowText((v) => !v)}>
+                  {showText ? 'Show page' : 'Show text'}
+                </button>
+              </>
+            ) : (
+              <span className="text-slate-400">{analysing ? 'Text not read yet…' : 'Text not read'}</span>
+            )}
+          </div>
           <div className="min-h-0 flex-1 p-2">
+            {showText && analysis ? (
+              <pre className="h-full overflow-auto whitespace-pre-wrap rounded bg-slate-50 p-3 font-sans text-xs leading-relaxed text-slate-800" data-testid="page-text">
+                {analysis.text || '(no text found)'}
+              </pre>
+            ) : (
             <PageImage
               page={page}
               url={url}
@@ -92,8 +125,9 @@ export default function SidePreview({
               groupNames={groupNames}
               notice={notice}
               onToggle={() => selection.onToggle(page.id)}
-              maxSideways={{ h: 'calc(clamp(360px,34vw,600px) - 2rem)', w: 'calc(100dvh - 16rem)' }}
+              maxSideways={{ h: 'calc(clamp(360px,34vw,600px) - 2rem)', w: 'calc(100dvh - 18rem)' }}
             />
+            )}
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-2 border-t px-3 py-2.5">
             <SelectionControls page={page} selection={selection} onNotice={setNotice} naming={naming} setNaming={setNaming} />
