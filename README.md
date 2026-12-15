@@ -29,10 +29,11 @@ npm run dev
 4. **Edit a group**: "Edit / preview" opens the group, where you can rename it, drag pages to reorder, rotate, preview, remove pages, add pages, set its size limit, or delete it. "+ Add N" on a group card appends the currently selected pages.
 5. **Generate**: produces one PDF per group, named after the group. Download each one, or all together as a ZIP.
 
-## Preview and grouping
+## Layout, preview and grouping
 
-- **Hover preview** (mouse): rest the mouse on a page for half a second and a large preview opens beside it, with the same controls as the preview window (select, create group, add to group, rotate, previous / next, Space and arrow keys, ⤢ for the full window). It stays open while the mouse is on it. Once a page is selected or the preview has been used, it stays open until closed with ✕ or Esc, and follows the page the mouse rests on next. On phones and tablets, use the 🔍 button.
-- **Group while previewing**: in the preview window, press **Space** (or *Select page*, or click the page) to select it, move with the arrow keys or *Previous / Next*, then *Create group* or *Add to group…*. The window stays open so the next group can be built straight away.
+- **Groups bar** (top): each group shows its name, page count and size. Click a group to open its window for all details and changes: rename, preview, reorder, add or remove pages, size limit and **Delete group**. When pages are selected, the **+ N** button on a group adds them to it. **Generate** is at the right end of the bar.
+- **Side preview** (right, on computers with a mouse and wide screens): rest the mouse on a page for a moment and it appears in the panel. The panel keeps the page when the mouse leaves; passing quickly over pages does not change it. Controls: **Select page** (or **Space**, or click the page), **Create group**, **Add to group…**, rotate, ← → (or arrow keys), 🔒 lock to keep one page, ⤢ full preview window, ⇥ hide the panel.
+- On phones, tablets and narrow windows, the 🔍 button on each page opens the preview window, which has the same select and group controls.
 
 ## Autosave and caching
 

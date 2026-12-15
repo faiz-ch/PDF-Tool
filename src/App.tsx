@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Thumb, { IconButton } from './components/Thumb';
 import { PreviewModal, type PreviewSelection } from './components/Modal';
-import PagePeek from './components/PagePeek';
+import SidePreview from './components/SidePreview';
+import GroupsBar from './components/GroupsBar';
+import { usePreviewKeys } from './components/PageView';
 import GroupEditor from './components/GroupEditor';
 import LimitSelect from './components/LimitSelect';
 import ResultsModal from './components/ResultsModal';
-import { buildPdf, fileToSource, forgetEditDoc, formatBytes, isSupported, nextRotation, uid } from './lib/pdf';
+import { buildPdf, fileToSource, forgetEditDoc, isSupported, nextRotation, uid } from './lib/pdf';
 import { PRIORITY, isCancelled, previews, renderer, type RenderJob } from './lib/renderer';
-import { fileNamesFor, generateGroup, resolveLimitBytes } from './lib/generate';
+import { fileNamesFor, generateGroup } from './lib/generate';
 import type { Group, GroupResult, LimitSetting, PageItem, Source } from './lib/types';
 import {
   EXPIRY_DAYS,
@@ -27,8 +29,24 @@ import {
 } from './lib/store';
 
 const THUMB_WIDTH = 260;
-const HOVER_DELAY_MS = 450; // mouse must rest this long before the hover preview opens or switches
-const HOVER_CLOSE_MS = 300; // grace time to move the mouse from a page onto its preview
+const HOVER_DELAY_MS = 250; // mouse must rest this long on a page before the side preview shows it
+const PANEL_SETTING = 'pdf-grouper.preview-panel';
+const WIDE_MIN_PX = 1024; // narrower screens use the 🔍 button and the preview window instead
+
+function readSetting(key: string) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+function writeSetting(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* settings are a convenience only */
+  }
+}
 
 export default function App() {
   const [sources, setSources] = useState<Source[]>([]);
@@ -48,7 +66,6 @@ export default function App() {
   const [dragOver, setDragOver] = useState(false);
   const [renderError, setRenderError] = useState<string | null>(null);
   const [rangeMode, setRangeMode] = useState(false);
-  const [groupsOpen, setGroupsOpen] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement>(null);
 
@@ -65,12 +82,12 @@ export default function App() {
 
   // Hover preview (mouse only; touch screens keep the 🔍 button)
   const canHover = useMemo(() => window.matchMedia?.('(hover: hover) and (pointer: fine)').matches ?? false, []);
-  const [peek, setPeek] = useState<{ id: string; rect: DOMRect } | null>(null);
-  const [peekPinned, setPeekPinned] = useState(false); // used (clicked, typed in) since it opened
-  const [peekNaming, setPeekNaming] = useState(false);
-  const switchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const overPeek = useRef(false);
+  const [wide, setWide] = useState(() => window.innerWidth >= WIDE_MIN_PX);
+  const [panelHidden, setPanelHidden] = useState(() => readSetting(PANEL_SETTING) === 'hidden');
+  const [sideId, setSideId] = useState<string | null>(null); // page shown in the side preview
+  const [sideLocked, setSideLocked] = useState(false);
+  const [sideNaming, setSideNaming] = useState(false);
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const sourceMap = useMemo(() => new Map(sources.map((s) => [s.id, s])), [sources]);
   const pageMap = useMemo(() => new Map(pool.map((p) => [p.id, p])), [pool]);
@@ -513,69 +530,50 @@ export default function App() {
     return () => clearTimeout(t);
   }, [restoring, sources, pool, groups, defaultLimit]);
 
-  /* ---------- Hover preview ---------- */
-  // Opens when the mouse rests on a page. It stays while the mouse is on it; once anything is
-  // selected, or it has been used, it stays until closed with ✕ or Esc, and follows the page
-  // the mouse rests on next.
+  /* ---------- Side preview (mouse, wide screens) ---------- */
+  // Shows the page the mouse last rested on; passing over pages quickly does not change it.
 
-  const hoverAllowed = canHover && !preview && !editingId && !results && naming === null;
-  const peekSticky = peekPinned || peekNaming || selected.size > 0;
-  const stickyRef = useRef(peekSticky);
-  stickyRef.current = peekSticky;
-  const namingRef = useRef(peekNaming);
-  namingRef.current = peekNaming;
-
-  const clearTimers = () => {
-    if (switchTimer.current) clearTimeout(switchTimer.current);
-    if (closeTimer.current) clearTimeout(closeTimer.current);
-    switchTimer.current = closeTimer.current = null;
-  };
-
-  const closePeek = useCallback(() => {
-    clearTimers();
-    overPeek.current = false;
-    setPeek(null);
-    setPeekPinned(false);
-    setPeekNaming(false);
+  useEffect(() => {
+    const onResize = () => setWide(window.innerWidth >= WIDE_MIN_PX);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  const scheduleClose = useCallback(() => {
-    if (closeTimer.current) clearTimeout(closeTimer.current);
-    closeTimer.current = setTimeout(() => {
-      if (!overPeek.current && !stickyRef.current) closePeek();
-    }, HOVER_CLOSE_MS);
-  }, [closePeek]);
+  const panelPossible = canHover && wide;
+  const sidePanelOn = panelPossible && !panelHidden;
+  const sideIndex = sideId ? pool.findIndex((p) => p.id === sideId) : -1;
+  const sideFrozen = sideLocked || sideNaming;
+  const frozenRef = useRef(sideFrozen);
+  frozenRef.current = sideFrozen;
 
   const startHover = useCallback(
-    (id: string, el: HTMLElement) => {
-      if (!hoverAllowed || namingRef.current) return; // never switch away while a group name is being typed
-      if (switchTimer.current) clearTimeout(switchTimer.current);
-      if (closeTimer.current) clearTimeout(closeTimer.current);
-      switchTimer.current = setTimeout(() => {
-        setPeek((cur) => (cur?.id === id ? cur : { id, rect: el.getBoundingClientRect() }));
-      }, HOVER_DELAY_MS);
+    (id: string) => {
+      if (!sidePanelOn || frozenRef.current) return;
+      if (hoverTimer.current) clearTimeout(hoverTimer.current);
+      hoverTimer.current = setTimeout(() => setSideId(id), HOVER_DELAY_MS);
     },
-    [hoverAllowed],
+    [sidePanelOn],
   );
 
   const endHover = useCallback(() => {
-    if (switchTimer.current) clearTimeout(switchTimer.current);
-    switchTimer.current = null;
-    scheduleClose();
-  }, [scheduleClose]);
+    if (hoverTimer.current) clearTimeout(hoverTimer.current);
+    hoverTimer.current = null;
+  }, []);
 
-  useEffect(() => {
-    if (!hoverAllowed) closePeek();
-  }, [hoverAllowed, closePeek]);
+  const setPanel = (hidden: boolean) => {
+    setPanelHidden(hidden);
+    writeSetting(PANEL_SETTING, hidden ? 'hidden' : 'shown');
+  };
 
-  useEffect(() => {
-    if (!peek) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closePeek();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [peek, closePeek]);
+  // Space selects the page in the side preview, arrow keys move it (not while a window is open).
+  usePreviewKeys(
+    sidePanelOn && sideIndex >= 0 && !preview && !editingId && !results,
+    sideIndex >= 0 ? pool[sideIndex] : undefined,
+    sideIndex,
+    pool.length,
+    (i) => pool[i] && setSideId(pool[i].id),
+    togglePage,
+  );
 
   const previewSelection: PreviewSelection = {
     selectedIds: selected,
@@ -593,14 +591,13 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // With the hover preview open, Esc closes it and keeps the selection.
-      if (e.key === 'Escape' && !preview && !editingId && !naming && !peek) clearSelection();
+      if (e.key === 'Escape' && !preview && !editingId && !naming) clearSelection();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [preview, editingId, naming, peek]);
+  }, [preview, editingId, naming]);
 
   const editing = groups.find((g) => g.id === editingId) ?? null;
-  const emptyGroups = groups.filter((g) => g.pageIds.length === 0).length;
 
   /* ---------- Render ---------- */
 
@@ -638,14 +635,6 @@ export default function App() {
           <h1 className="text-lg font-bold text-slate-900">PDF Grouper</h1>
           <p className="hidden text-xs text-slate-500 sm:block">Files are processed on this computer and never uploaded.</p>
         </div>
-        <button
-          className="btn relative md:hidden"
-          onClick={() => setGroupsOpen(true)}
-          aria-label={`Open groups (${groups.length})`}
-        >
-          Groups
-          <span className="rounded-full bg-blue-700 px-1.5 text-xs font-semibold text-white">{groups.length}</span>
-        </button>
         <div className="flex w-full gap-2 sm:w-auto">
           <button className="btn-primary flex-1 sm:flex-none" onClick={() => fileInput.current?.click()}>
             + Add <span className="hidden sm:inline">PDFs / images</span>
@@ -728,8 +717,18 @@ export default function App() {
       )}
 
       <div className="flex min-h-0 flex-1">
+        <div className="flex min-w-0 flex-1 flex-col">
+        <GroupsBar
+          groups={groups}
+          estimates={estimates}
+          defaultLimitMb={defaultLimitMb}
+          selectedCount={selected.size}
+          onOpen={setEditingId}
+          onAddSelected={addSelectedTo}
+          onGenerate={generate}
+        />
         {/* Page pool */}
-        <main ref={mainRef} onScroll={peek && !peekSticky ? closePeek : undefined} className="relative min-w-0 flex-1 overflow-y-auto p-3 sm:p-5">
+        <main ref={mainRef} className="relative min-w-0 flex-1 overflow-y-auto p-3 sm:p-5">
           {pool.length === 0 && restoring ? (
             <div className="flex h-full items-center justify-center text-slate-500">
               <span className="animate-pulse">Checking for saved work…</span>
@@ -785,8 +784,8 @@ export default function App() {
                       label={pageLabel(p)}
                       selected={selected.has(p.id)}
                       onClick={(e) => onPageClick(i, e)}
-                      onHoverStart={canHover ? (el) => startHover(p.id, el) : undefined}
-                      onHoverEnd={canHover ? endHover : undefined}
+                      onHoverStart={sidePanelOn ? () => startHover(p.id) : undefined}
+                      onHoverEnd={sidePanelOn ? endHover : undefined}
                       badge={
                         count > 0 && (
                           <span
@@ -799,7 +798,7 @@ export default function App() {
                       }
                       actions={
                         <>
-                          {!canHover && (
+                          {!sidePanelOn && (
                             <IconButton title="Preview" onClick={() => setPreview({ list: pool, index: i })}>
                               🔍
                             </IconButton>
@@ -864,113 +863,35 @@ export default function App() {
           )}
         </main>
 
-        {/* Group panel: side column on tablet/desktop, bottom drawer on phones */}
-        {groupsOpen && (
-          <div className="fixed inset-0 z-30 bg-slate-900/40 md:hidden" onClick={() => setGroupsOpen(false)} />
-        )}
-        <aside
-          className={`fixed inset-x-0 bottom-0 z-40 flex max-h-[85dvh] flex-col rounded-t-2xl bg-white shadow-2xl transition-transform duration-200 md:visible md:static md:z-auto md:max-h-none md:w-64 md:shrink-0 md:translate-y-0 md:rounded-none md:border-l md:shadow-none lg:w-80 ${
-            groupsOpen ? 'translate-y-0' : 'invisible translate-y-full'
-          }`}
-        >
-          <div className="mx-auto mt-2 h-1.5 w-10 rounded-full bg-slate-300 md:hidden" />
-          <div className="flex items-start gap-2 border-b px-4 py-3">
-            <div className="flex-1">
-              <h2 className="font-semibold">Groups ({groups.length})</h2>
-              <p className="text-xs text-slate-500">Each group becomes one PDF, named after the group.</p>
-            </div>
-            <button className="btn md:hidden" onClick={() => setGroupsOpen(false)}>
-              Close
-            </button>
-          </div>
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
-            {groups.length === 0 && (
-              <p className="p-4 text-center text-sm text-slate-400">
-                <span className="hidden md:inline">Select pages on the left, then click “Create group”.</span>
-                <span className="md:hidden">Select pages, then tap “Create group”.</span>
-              </p>
-            )}
-            {groups.map((g) => {
-              const est = estimates[g.id];
-              const limit = resolveLimitBytes(g, defaultLimitMb);
-              const over = est && limit != null && est.size > limit;
-              const limitText =
-                g.limit === 'default' ? `default (${defaultLimitLabel})` : g.limit === null ? 'no limit' : `${g.limit} MB`;
-              return (
-                <div key={g.id} className="rounded-lg border border-slate-200 p-3 hover:border-slate-300">
-                  <div className="flex items-start gap-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate font-semibold" title={g.name}>
-                        {g.name || <span className="italic text-slate-400">Unnamed</span>}
-                      </div>
-                      <div className="text-xs text-slate-500">
-                        {g.pageIds.length} page{g.pageIds.length === 1 ? '' : 's'} · limit {limitText}
-                      </div>
-                    </div>
-                    <IconButton title="Delete group" tone="danger" onClick={() => confirm(`Delete group "${g.name}"?`) && deleteGroup(g.id)}>
-                      ✕
-                    </IconButton>
-                  </div>
-                  <div className="mt-2 flex gap-1 overflow-hidden">
-                    {g.pageIds.slice(0, 6).map((id) => {
-                      const p = pageMap.get(id);
-                      return (
-                        <div key={id} className="flex h-12 w-9 shrink-0 items-center justify-center overflow-hidden rounded border bg-slate-50">
-                          {p?.thumb && (
-                            <img src={p.thumb} alt="" className="max-h-full max-w-full" style={{ transform: `rotate(${p.rotation}deg)` }} />
-                          )}
-                        </div>
-                      );
-                    })}
-                    {g.pageIds.length > 6 && (
-                      <div className="flex h-12 w-9 items-center justify-center text-xs text-slate-500">+{g.pageIds.length - 6}</div>
-                    )}
-                  </div>
-                  <div className={`mt-2 text-xs ${over ? 'text-amber-700' : 'text-slate-500'}`}>
-                    {g.pageIds.length === 0
-                      ? '⚠ Empty group, will be skipped'
-                      : est
-                        ? `Est. size ${formatBytes(est.size)}${over ? ' · will be compressed' : ''}`
-                        : 'Estimating size…'}
-                  </div>
-                  <div className="mt-2 flex gap-2">
-                    <button
-                      className="btn flex-1"
-                      onClick={() => {
-                        setEditingId(g.id);
-                        setGroupsOpen(false);
-                      }}
-                    >
-                      Edit / preview
-                    </button>
-                    {selected.size > 0 && (
-                      <button className="btn flex-1" onClick={() => addSelectedTo(g)} title="Add the selected pages to this group">
-                        + Add {selected.size}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-          <div className="border-t p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-            {emptyGroups > 0 && (
-              <p className="mb-2 text-xs text-amber-700">
-                {emptyGroups} empty group{emptyGroups > 1 ? 's' : ''} will be skipped.
-              </p>
-            )}
+        </div>
+
+        {sidePanelOn ? (
+          <SidePreview
+            list={pool}
+            index={sideIndex}
+            sources={sourceMap}
+            selection={previewSelection}
+            label={pageLabel}
+            locked={sideLocked}
+            onLock={setSideLocked}
+            onIndex={(i) => pool[i] && setSideId(pool[i].id)}
+            onExpand={() => sideIndex >= 0 && setPreview({ list: pool, index: sideIndex })}
+            onRotate={rotatePage}
+            onCollapse={() => setPanel(true)}
+            onNamingChange={setSideNaming}
+          />
+        ) : (
+          panelPossible && (
             <button
-              className="btn-primary w-full py-2.5 text-base"
-              disabled={groups.length - emptyGroups === 0}
-              onClick={() => {
-                setGroupsOpen(false);
-                generate();
-              }}
+              className="flex w-9 shrink-0 flex-col items-center gap-2 border-l bg-white pt-4 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+              onClick={() => setPanel(false)}
+              title="Show the preview panel"
+              aria-label="Show preview"
             >
-              Generate {groups.length - emptyGroups || ''} PDF{groups.length - emptyGroups === 1 ? '' : 's'}
+              ⇤<span className="[writing-mode:vertical-rl]">Preview</span>
             </button>
-          </div>
-        </aside>
+          )
+        )}
       </div>
 
       {editing && (
@@ -998,41 +919,6 @@ export default function App() {
           selection={previewSelection}
         />
       )}
-
-      {peek &&
-        hoverAllowed &&
-        (() => {
-          const index = pool.findIndex((p) => p.id === peek.id);
-          if (index < 0) return null;
-          return (
-            <PagePeek
-              list={pool}
-              index={index}
-              sources={sourceMap}
-              anchor={peek.rect}
-              selection={previewSelection}
-              label={pageLabel}
-              sticky={peekSticky}
-              onIndex={(i) => pool[i] && setPeek((cur) => cur && { ...cur, id: pool[i].id })}
-              onClose={closePeek}
-              onExpand={() => {
-                closePeek();
-                setPreview({ list: pool, index });
-              }}
-              onRotate={rotatePage}
-              onInteract={() => setPeekPinned(true)}
-              onNamingChange={setPeekNaming}
-              onMouseEnter={() => {
-                overPeek.current = true;
-                clearTimers();
-              }}
-              onMouseLeave={() => {
-                overPeek.current = false;
-                scheduleClose();
-              }}
-            />
-          );
-        })()}
 
       {results && (
         <ResultsModal
